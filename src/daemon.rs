@@ -7,6 +7,7 @@ use crate::clip::{Clip, INLINE_THRESHOLD, Payload, Rep, new_spool_path};
 use crate::clipboard;
 use crate::config::{self, Config};
 use crate::history::{Direction, History};
+use crate::ipc::{self, IpcCmd};
 use crate::net;
 use anyhow::{Result, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -25,12 +26,15 @@ const MAX_INFLIGHT: usize = 4;
 const MAX_REPS_PER_ITEM: usize = 32;
 
 pub async fn run() -> Result<()> {
-    let cfg = Config::load()?;
+    let mut cfg = Config::load()?;
     let keys = config::load_keys()?;
     let spool_dir = config::spool_dir();
     cleanup_spool_dir(&spool_dir);
     let mut history = History::open_default()?;
     let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, None);
+
+    let ipc_listener = ipc::bind_listener()?;
+    info!("ipc listening on {}", ipc::socket_path().display());
 
     let (ltx, mut lrx) = tokio::sync::mpsc::unbounded_channel();
     let cb = clipboard::spawn(ltx, cfg.max_item_bytes, cfg.sync_primary, spool_dir.clone())?;
@@ -38,13 +42,58 @@ pub async fn run() -> Result<()> {
     let mut active_id: Option<String> = None;
     let mut backoff = 1u64;
     loop {
-        match session(&cfg, &keys, &mut lrx, &cb, &mut history, &spool_dir, &mut active_id, &mut backoff).await {
+        match session(&mut cfg, &keys, &mut lrx, &cb, &mut history, &spool_dir, &ipc_listener, &mut active_id, &mut backoff).await {
             Ok(()) => info!("disconnected"),
             Err(e) => warn!("session: {e:#}"),
         }
-        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        // Keep serving IPC even while waiting to reconnect.
+        let sleep = tokio::time::sleep(Duration::from_secs(backoff));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                res = ipc_listener.accept() => {
+                    if let Ok((mut stream, _)) = res {
+                        handle_ipc(&mut stream, &mut cfg, &mut history, &cb, &mut active_id).await;
+                    }
+                }
+            }
+        }
         backoff = (backoff * 2).min(30);
     }
+}
+
+async fn handle_ipc(
+    stream: &mut tokio::net::UnixStream,
+    cfg: &mut Config,
+    history: &mut History,
+    cb: &clipboard::ClipboardHandle,
+    active_id: &mut Option<String>,
+) {
+    let reply = match ipc::read_cmd(stream).await {
+        Ok(IpcCmd::Ping) => Ok(()),
+        Ok(IpcCmd::Reload) => match Config::load() {
+            Ok(new_cfg) => {
+                *cfg = new_cfg;
+                let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
+                info!("reloaded config via IPC");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        Ok(IpcCmd::Recopy(id)) => match history.load_clip(&id) {
+            Ok(Some(clip)) => {
+                *active_id = Some(id.clone());
+                cb.set(clip);
+                info!("re-copied history item {}", &id[..id.len().min(8)]);
+                Ok(())
+            }
+            Ok(None) => Err(anyhow::anyhow!("history item not found")),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    ipc::write_reply(stream, reply).await;
 }
 
 fn cleanup_spool_dir(dir: &PathBuf) {
@@ -202,12 +251,13 @@ impl Incoming {
 
 #[allow(clippy::too_many_arguments)]
 async fn session(
-    cfg: &Config,
+    cfg: &mut Config,
     keys: &Keys,
     lrx: &mut UnboundedReceiver<Clip>,
     cb: &clipboard::ClipboardHandle,
     history: &mut History,
     spool_dir: &PathBuf,
+    ipc_listener: &tokio::net::UnixListener,
     active_id: &mut Option<String>,
     backoff: &mut u64,
 ) -> Result<()> {
@@ -291,6 +341,11 @@ async fn session(
                     if n > 0 {
                         info!("pruned {n} expired history item(s)");
                     }
+                }
+            }
+            res = ipc_listener.accept() => {
+                if let Ok((mut stream, _)) = res {
+                    handle_ipc(&mut stream, cfg, history, cb, active_id).await;
                 }
             }
         }

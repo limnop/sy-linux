@@ -3,12 +3,16 @@ mod clipboard;
 mod config;
 mod daemon;
 mod history;
+mod ipc;
 mod net;
+mod tui;
 
 use anyhow::{Result, bail};
 use std::io::Write;
 
 const USAGE: &str = "usage:
+  sy                    open the interactive history TUI
+  sy tui                open the interactive history TUI
   sy join <ip:port>     pair this device with a sy-server
   sy daemon             run the background sync daemon
   sy history [limit]    list recent local clipboard history";
@@ -16,13 +20,17 @@ const USAGE: &str = "usage:
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args: Vec<String> = std::env::args().collect();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     match args.get(1).map(String::as_str) {
+        None | Some("tui") => tui::run(),
         Some("join") => {
             let Some(addr) = args.get(2) else { bail!("{USAGE}") };
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             rt.block_on(join(addr))
         }
-        Some("daemon") => rt.block_on(daemon::run()),
+        Some("daemon") => {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            rt.block_on(daemon::run())
+        }
         Some("history") => {
             let limit = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
             show_history(limit)

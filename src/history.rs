@@ -226,7 +226,6 @@ impl History {
     }
 
     /// Reconstruct a Clip from history (for re-copying from TUI).
-    #[allow(dead_code)]
     pub fn load_clip(&self, id: &str) -> Result<Option<Clip>> {
         let mut stmt = self.conn.prepare(
             "SELECT mime, len, file_name, blob_path, inline_data
@@ -251,6 +250,29 @@ impl History {
             reps.push(Rep { mime, len, file_name, payload });
         }
         if reps.is_empty() { Ok(None) } else { Ok(Some(Clip { reps })) }
+    }
+
+    /// Delete a single history item and unlink its blob/file payloads.
+    pub fn delete(&mut self, id: &str) -> Result<bool> {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("SELECT blob_path FROM item_reps WHERE item_id = ?1 AND blob_path IS NOT NULL")?;
+            for p in stmt.query_map([id], |r| r.get::<_, String>(0))? {
+                paths.push(PathBuf::from(p?));
+            }
+        }
+        let n = tx.execute("DELETE FROM items WHERE id = ?1", [id])?;
+        tx.commit()?;
+        for p in paths {
+            let _ = std::fs::remove_file(&p);
+            if let Some(parent) = p.parent() {
+                if parent.starts_with(&self.files_dir) && parent != self.files_dir {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+        }
+        Ok(n > 0)
     }
 
     /// Prune expired/excess items according to retention policy and unlink
