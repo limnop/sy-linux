@@ -28,3 +28,9 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 toml = "1.2.3"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
