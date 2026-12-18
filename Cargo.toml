@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+qrcodegen = "1.8"
 anyhow = "1.0.105"
 crossterm = "0.29.0"
 env_logger = { version = "0.11.13", default-features = false }

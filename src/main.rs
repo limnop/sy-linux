@@ -1,3 +1,4 @@
+mod circle;
 mod clip;
 mod clipboard;
 mod config;
@@ -14,8 +15,9 @@ use std::io::Write;
 const USAGE: &str = "usage:
   sy                               open the interactive history TUI
   sy tui                           open the interactive history TUI
-  sy register <ip:port> <username> create a new sync circle (outputs Aegis TOTP secret)
+  sy register <ip:port> <username> create a new sync circle (一次性 Aegis 二维码)
   sy join <ip:port> <username>     join an existing sync circle with Aegis 6-digit code
+  sy circle status|delete|cancel [HOST:PORT USER SHA256]
   sy daemon                        run the background sync daemon
   sy history [limit]               list recent local clipboard history";
 
@@ -24,7 +26,9 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         None | Some("tui") => tui::run(),
+        Some("circle") => tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(circle::manage(&args[2..])),
         Some("register") => {
+            circle::check_console()?;
             let (Some(addr), Some(user)) = (args.get(2), args.get(3)) else { bail!("{USAGE}") };
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             rt.block_on(register(addr, user))
@@ -91,7 +95,7 @@ async fn register(addr: &str, raw_user: &str) -> Result<()> {
     let device: [u8; 16] = sy_proto::random_bytes()?;
     let dev_name = config::default_device_name();
     let _nonce = net::hello(&mut ws, device).await?;
-    let (device_token, enc_key, totp_secret, otpauth_uri) = net::register(&mut ws, &username, &dev_name).await?;
+    let (device_token, enc_key, _, otpauth_uri) = net::register(&mut ws, &username, &dev_name).await?;
     let _ = ws.close(None).await;
     let keys = sy_proto::Keys { auth_key: device_token, enc_key };
     config::save_keys(&keys)?;
@@ -109,9 +113,7 @@ async fn register(addr: &str, raw_user: &str) -> Result<()> {
     };
     cfg.save()?;
     println!("\nRegistered new sync circle: {username}");
-    println!("Aegis TOTP Secret: {totp_secret}");
-    println!("Aegis otpauth URI: {otpauth_uri}");
-    println!("(Import this secret into Aegis to join other devices!)");
+    circle::show_qr(&otpauth_uri)?;
     println!("Config: {}", config::config_dir().join("config.toml").display());
     Ok(())
 }
