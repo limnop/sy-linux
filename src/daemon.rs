@@ -9,6 +9,7 @@ use crate::config::{self, Config};
 use crate::history::{Direction, History};
 use crate::ipc::{self, IpcCmd};
 use crate::net;
+use crate::tray::{self, TrayHandle};
 use anyhow::{Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use log::{info, warn};
@@ -36,15 +37,41 @@ pub async fn run() -> Result<()> {
     let ipc_listener = ipc::bind_listener()?;
     info!("ipc listening on {}", ipc::socket_path().display());
 
+    let quit_notify = Arc::new(tokio::sync::Notify::new());
+    let tray = tray::spawn(quit_notify.clone()).await;
+
     let (ltx, mut lrx) = tokio::sync::mpsc::unbounded_channel();
     let cb = clipboard::spawn(ltx, cfg.max_item_bytes, cfg.sync_primary, spool_dir.clone())?;
     info!("clipboard monitor started; server {}", cfg.server);
     let mut active_id: Option<String> = None;
     let mut backoff = 1u64;
     loop {
-        match session(&mut cfg, &keys, &mut lrx, &cb, &mut history, &spool_dir, &ipc_listener, &mut active_id, &mut backoff).await {
+        if tray.should_quit() {
+            break;
+        }
+        match session(
+            &mut cfg,
+            &keys,
+            &mut lrx,
+            &cb,
+            &mut history,
+            &spool_dir,
+            &ipc_listener,
+            &tray,
+            &quit_notify,
+            &mut active_id,
+            &mut backoff,
+        )
+        .await
+        {
             Ok(()) => info!("disconnected"),
             Err(e) => warn!("session: {e:#}"),
+        }
+        tray.set_connected(false);
+        tray.end_upload();
+        tray.end_download();
+        if tray.should_quit() {
+            break;
         }
         // Keep serving IPC even while waiting to reconnect.
         let sleep = tokio::time::sleep(Duration::from_secs(backoff));
@@ -52,6 +79,7 @@ pub async fn run() -> Result<()> {
         loop {
             tokio::select! {
                 _ = &mut sleep => break,
+                _ = quit_notify.notified() => break,
                 res = ipc_listener.accept() => {
                     if let Ok((mut stream, _)) = res {
                         handle_ipc(&mut stream, &mut cfg, &mut history, &cb, &mut active_id).await;
@@ -59,8 +87,14 @@ pub async fn run() -> Result<()> {
                 }
             }
         }
+        if tray.should_quit() {
+            break;
+        }
         backoff = (backoff * 2).min(30);
     }
+    let _ = std::fs::remove_file(ipc::socket_path());
+    info!("sy daemon exited cleanly");
+    Ok(())
 }
 
 async fn handle_ipc(
@@ -258,6 +292,8 @@ async fn session(
     history: &mut History,
     spool_dir: &PathBuf,
     ipc_listener: &tokio::net::UnixListener,
+    tray: &TrayHandle,
+    quit_notify: &tokio::sync::Notify,
     active_id: &mut Option<String>,
     backoff: &mut u64,
 ) -> Result<()> {
@@ -267,6 +303,7 @@ async fn session(
     let (_, nonce) = net::hello(&mut ws, dev).await?;
     net::auth(&mut ws, &keys.auth_key, &nonce, dev).await?;
     info!("connected to {}", cfg.server);
+    tray.set_connected(true);
     *backoff = 1;
     // 丢弃不补: anything copied while offline is not sent.
     while let Ok(stale) = lrx.try_recv() {
@@ -282,11 +319,19 @@ async fn session(
 
     loop {
         tokio::select! {
+            _ = quit_notify.notified() => return Ok(()),
             clip = lrx.recv() => {
                 let Some(mut clip) = clip else { bail!("clipboard thread gone") };
+                if tray.is_paused() {
+                    discard_spool(&clip, spool_dir);
+                    continue;
+                }
                 let id: [u8; 16] = sy_proto::random_bytes()?;
                 let created_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-                if let Err(e) = send_clip_streaming(&mut sink, keys, dev, id, created_ms, &clip).await {
+                tray.start_upload();
+                let send_res = send_clip_streaming(&mut sink, keys, dev, id, created_ms, &clip).await;
+                tray.end_upload();
+                if let Err(e) = send_res {
                     discard_spool(&clip, spool_dir);
                     return Err(e);
                 }
@@ -305,8 +350,12 @@ async fn session(
                 let Message::Binary(b) = msg else { continue };
                 match Frame::decode(&b)? {
                     Frame::ClipStart { id, from, prefix } => {
+                        if tray.is_paused() {
+                            continue;
+                        }
                         if inflight.len() >= MAX_INFLIGHT { inflight.clear(); }
                         inflight.insert(id, Incoming::new(from, StreamDecryptor::new(&keys.enc_key, &id, prefix)?, spool_dir.clone()));
+                        tray.start_download();
                     }
                     Frame::ClipChunk { id, last, data } => {
                         let Some(inc) = inflight.get_mut(&id) else { continue };
@@ -314,6 +363,7 @@ async fn session(
                             Ok(false) => {}
                             Ok(true) => {
                                 let inc = inflight.remove(&id).unwrap();
+                                if inflight.is_empty() { tray.end_download(); }
                                 let (created_ms, from, mut clip) = inc.into_clip();
                                 let total = clip.total_bytes();
                                 match history.record(id, created_ms, Direction::Down, from, &mut clip) {
@@ -326,10 +376,17 @@ async fn session(
                                 info!("↓ received {} rep(s), {total} bytes", clip.reps.len());
                                 cb.set(clip);
                             }
-                            Err(e) => { warn!("dropping incoming item: {e:#}"); inflight.remove(&id); }
+                            Err(e) => {
+                                warn!("dropping incoming item: {e:#}");
+                                inflight.remove(&id);
+                                if inflight.is_empty() { tray.end_download(); }
+                            }
                         }
                     }
-                    Frame::ClipAbort { id } => { inflight.remove(&id); }
+                    Frame::ClipAbort { id } => {
+                        inflight.remove(&id);
+                        if inflight.is_empty() { tray.end_download(); }
+                    }
                     _ => {}
                 }
             }

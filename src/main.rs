@@ -5,6 +5,7 @@ mod daemon;
 mod history;
 mod ipc;
 mod net;
+mod tray;
 mod tui;
 
 use anyhow::{Result, bail};

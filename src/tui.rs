@@ -330,24 +330,16 @@ fn draw(f: &mut Frame, app: &mut App) {
     ]);
     f.render_widget(Paragraph::new(header), root[0]);
 
-    // Main body: 3 columns (List | Preview | Sidebar) on wide screens, or 2 columns on narrow screens.
-    let (list_area, preview_area, sidebar_area) = if root[1].width >= 100 {
-        let cols = Layout::default()
-            .direction(LayoutDir::Horizontal)
-            .constraints([Constraint::Percentage(34), Constraint::Percentage(40), Constraint::Percentage(26)])
-            .split(root[1]);
-        (cols[0], cols[1], cols[2])
-    } else {
-        let cols = Layout::default()
-            .direction(LayoutDir::Horizontal)
-            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-            .split(root[1]);
-        let right = Layout::default()
-            .direction(LayoutDir::Vertical)
-            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-            .split(cols[1]);
-        (cols[0], right[0], right[1])
-    };
+    // Main body: 2 columns (Left: History list | Right: Preview + bottom info bar).
+    let cols = Layout::default()
+        .direction(LayoutDir::Horizontal)
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+        .split(root[1]);
+    let right = Layout::default()
+        .direction(LayoutDir::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(5)])
+        .split(cols[1]);
+    let (list_area, preview_area, info_area) = (cols[0], right[0], right[1]);
 
     // Left: History list
     let list_items: Vec<ListItem> = app
@@ -370,7 +362,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         .highlight_style(Style::default().bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD));
     f.render_stateful_widget(list, list_area, &mut app.list_state);
 
-    // Center: Preview
+    // Right top: Preview
     let preview_block = Block::default().borders(Borders::ALL).title(" 内容预览 ");
     let preview_inner = preview_block.inner(preview_area);
     f.render_widget(preview_block, preview_area);
@@ -389,30 +381,34 @@ fn draw(f: &mut Frame, app: &mut App) {
         }
     }
 
-    // Right: Sidebar (metadata + local file path)
-    let sidebar_block = Block::default().borders(Borders::ALL).title(" 详情 / 存放位置 ");
-    let sidebar_lines = if let Some(it) = app.selected() {
-        let dir_str = if it.direction == Direction::Up { "↑ 本机上传" } else { "↓ 远端下载" };
-        let path_line = match &it.local_path {
-            Some(p) => Line::from(Span::styled(p.display().to_string(), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
-            None => Line::from(Span::styled("（无独立文件，数据库内联）", Style::default().fg(Color::DarkGray))),
+    // Right bottom: File path & metadata
+    let info_block = Block::default().borders(Borders::ALL).title(" 存放位置与信息 ");
+    let info_lines = if let Some(it) = app.selected() {
+        let dir_str = if it.direction == Direction::Up { "↑上传" } else { "↓下载" };
+        let path_span = match &it.local_path {
+            Some(p) => Span::styled(p.display().to_string(), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            None => Span::styled("（无独立文件，数据库内联）", Style::default().fg(Color::DarkGray)),
         };
         vec![
-            Line::from(Span::styled("存放位置:", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
-            path_line,
-            Line::from(""),
-            Line::from(format!("方向: {dir_str}")),
-            Line::from(format!("类型: {}", it.kind)),
-            Line::from(format!("MIME: {}", it.primary_mime)),
-            Line::from(format!("大小: {}", fmt_bytes(it.total_bytes))),
-            Line::from(format!("时间: {}", fmt_unix_ms(it.created_ms))),
-            Line::from(format!("设备: {}", &it.from_device[..it.from_device.len().min(8)])),
-            Line::from(format!("SHA256: {}", &it.sha256[..it.sha256.len().min(16)])),
+            Line::from(vec![Span::styled("存放位置: ", Style::default().fg(Color::Cyan)), path_span]),
+            Line::from(format!(
+                "{} | {} ({}) | {} | {} | 设备 {}",
+                dir_str,
+                it.kind,
+                it.primary_mime,
+                fmt_bytes(it.total_bytes),
+                fmt_unix_ms(it.created_ms),
+                &it.from_device[..it.from_device.len().min(8)]
+            )),
+            Line::from(Span::styled(
+                format!("SHA256: {}", &it.sha256[..it.sha256.len().min(24)]),
+                Style::default().fg(Color::DarkGray),
+            )),
         ]
     } else {
         vec![Line::from("无选中条目")]
     };
-    f.render_widget(Paragraph::new(sidebar_lines).block(sidebar_block).wrap(Wrap { trim: false }), sidebar_area);
+    f.render_widget(Paragraph::new(info_lines).block(info_block).wrap(Wrap { trim: false }), info_area);
 
     // Footer
     let footer_text = if app.status.is_empty() {

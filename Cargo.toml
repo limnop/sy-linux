@@ -10,6 +10,7 @@ env_logger = { version = "0.11.13", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 hex = "0.4.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+ksni = "0.3.9"
 libc = "0.2.191"
 log = "0.4.35"
 ratatui = "0.30.2"
