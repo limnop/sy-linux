@@ -95,21 +95,57 @@ pub async fn recv(ws: &mut Ws) -> Result<Frame> {
     }
 }
 
-/// Send Hello and return the server's (salt, nonce).
-pub async fn hello(ws: &mut Ws, device: [u8; 16]) -> Result<([u8; 16], [u8; 32])> {
+/// Send Hello and return the server's challenge nonce.
+pub async fn hello(ws: &mut Ws, device: [u8; 16]) -> Result<[u8; 32]> {
     send(ws, &Frame::Hello { version: PROTOCOL_VERSION, device_id: device }).await?;
     match recv(ws).await? {
-        Frame::Challenge { salt, nonce } => Ok((salt, nonce)),
+        Frame::Challenge { nonce } => Ok(nonce),
+        Frame::AuthFail { reason } => bail!("{reason}"),
         _ => bail!("unexpected frame, expected Challenge"),
     }
 }
 
-pub async fn auth(ws: &mut Ws, auth_key: &[u8; 32], nonce: &[u8; 32], device: [u8; 16]) -> Result<()> {
-    let mac = sy_proto::crypto::auth_response(auth_key, nonce, &device);
-    send(ws, &Frame::Auth { mac }).await?;
+pub async fn auth(ws: &mut Ws, device_token: &[u8; 32], nonce: &[u8; 32], device: [u8; 16], username: &str) -> Result<()> {
+    let mac = sy_proto::crypto::auth_response_v2(device_token, nonce, &device, username);
+    send(ws, &Frame::Auth { username: username.to_string(), mac }).await?;
     match recv(ws).await? {
         Frame::AuthOk => Ok(()),
-        Frame::AuthFail => bail!("authentication failed (wrong password?)"),
+        Frame::AuthFail { reason } => bail!("authentication failed: {reason}"),
         _ => bail!("unexpected frame during auth"),
+    }
+}
+
+pub async fn register(ws: &mut Ws, username: &str, device_name: &str) -> Result<([u8; 32], [u8; 32], String, String)> {
+    send(
+        ws,
+        &Frame::Register {
+            username: username.to_string(),
+            device_name: device_name.to_string(),
+        },
+    )
+    .await?;
+    match recv(ws).await? {
+        Frame::RegisterOk { device_token, enc_key, totp_secret, otpauth_uri } => {
+            Ok((device_token, enc_key, totp_secret, otpauth_uri))
+        }
+        Frame::AuthFail { reason } => bail!("{reason}"),
+        _ => bail!("unexpected frame during register"),
+    }
+}
+
+pub async fn join_circle(ws: &mut Ws, username: &str, totp_code: &str, device_name: &str) -> Result<([u8; 32], [u8; 32])> {
+    send(
+        ws,
+        &Frame::Join {
+            username: username.to_string(),
+            totp_code: totp_code.to_string(),
+            device_name: device_name.to_string(),
+        },
+    )
+    .await?;
+    match recv(ws).await? {
+        Frame::JoinOk { device_token, enc_key } => Ok((device_token, enc_key)),
+        Frame::AuthFail { reason } => bail!("{reason}"),
+        _ => bail!("unexpected frame during join"),
     }
 }

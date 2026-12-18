@@ -28,7 +28,7 @@ const MAX_REPS_PER_ITEM: usize = 32;
 
 pub async fn run() -> Result<()> {
     let mut cfg = Config::load()?;
-    let keys = config::load_keys()?;
+    let mut keys = config::load_keys()?;
     let spool_dir = config::spool_dir();
     cleanup_spool_dir(&spool_dir);
     let mut history = History::open_default()?;
@@ -48,6 +48,12 @@ pub async fn run() -> Result<()> {
     loop {
         if tray.should_quit() {
             break;
+        }
+        if let Ok(new_cfg) = Config::load() {
+            cfg = new_cfg;
+        }
+        if let Ok(new_keys) = config::load_keys() {
+            keys = new_keys;
         }
         match session(
             &mut cfg,
@@ -82,7 +88,10 @@ pub async fn run() -> Result<()> {
                 _ = quit_notify.notified() => break,
                 res = ipc_listener.accept() => {
                     if let Ok((mut stream, _)) = res {
-                        handle_ipc(&mut stream, &mut cfg, &mut history, &cb, &mut active_id).await;
+                        if handle_ipc(&mut stream, &mut cfg, &mut history, &cb, &mut active_id).await {
+                            backoff = 1;
+                            break;
+                        }
                     }
                 }
             }
@@ -103,14 +112,22 @@ async fn handle_ipc(
     history: &mut History,
     cb: &clipboard::ClipboardHandle,
     active_id: &mut Option<String>,
-) {
+) -> bool {
+    let mut need_reconnect = false;
     let reply = match ipc::read_cmd(stream).await {
         Ok(IpcCmd::Ping) => Ok(()),
         Ok(IpcCmd::Reload) => match Config::load() {
             Ok(new_cfg) => {
+                if new_cfg.server != cfg.server
+                    || new_cfg.username != cfg.username
+                    || new_cfg.device_id != cfg.device_id
+                    || new_cfg.cert_sha256 != cfg.cert_sha256
+                {
+                    need_reconnect = true;
+                }
                 *cfg = new_cfg;
                 let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
-                info!("reloaded config via IPC");
+                info!("reloaded config via IPC (reconnect={need_reconnect})");
                 Ok(())
             }
             Err(e) => Err(e),
@@ -128,6 +145,7 @@ async fn handle_ipc(
         Err(e) => Err(e),
     };
     ipc::write_reply(stream, reply).await;
+    need_reconnect
 }
 
 fn cleanup_spool_dir(dir: &PathBuf) {
@@ -275,11 +293,11 @@ impl Incoming {
         Ok(last)
     }
 
-    fn into_clip(mut self) -> (u64, [u8; 16], Clip) {
+    fn into_clip(mut self) -> (u64, [u8; 16], String, Clip) {
         self.finished = true;
         let meta = self.meta.take().unwrap();
         let reps = std::mem::take(&mut self.done_reps);
-        (meta.created_unix_ms, self.from, Clip { reps })
+        (meta.created_unix_ms, self.from, meta.source, Clip { reps })
     }
 }
 
@@ -300,8 +318,8 @@ async fn session(
     let dev = cfg.device_id()?;
     let (ws, _) = net::connect(&cfg.server, Some(cfg.cert_pin()?)).await?;
     let mut ws = ws;
-    let (_, nonce) = net::hello(&mut ws, dev).await?;
-    net::auth(&mut ws, &keys.auth_key, &nonce, dev).await?;
+    let nonce = net::hello(&mut ws, dev).await?;
+    net::auth(&mut ws, &keys.auth_key, &nonce, dev, &cfg.username).await?;
     info!("connected to {}", cfg.server);
     tray.set_connected(true);
     *backoff = 1;
@@ -329,14 +347,14 @@ async fn session(
                 let id: [u8; 16] = sy_proto::random_bytes()?;
                 let created_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
                 tray.start_upload();
-                let send_res = send_clip_streaming(&mut sink, keys, dev, id, created_ms, &clip).await;
+                let send_res = send_clip_streaming(&mut sink, keys, dev, id, created_ms, &cfg.device_name, &clip).await;
                 tray.end_upload();
                 if let Err(e) = send_res {
                     discard_spool(&clip, spool_dir);
                     return Err(e);
                 }
                 let total = clip.total_bytes();
-                match history.record(id, created_ms, Direction::Up, dev, &mut clip) {
+                match history.record(id, created_ms, Direction::Up, dev, &cfg.device_name, &mut clip) {
                     Ok(item) => {
                         *active_id = Some(item.id);
                         let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
@@ -350,23 +368,43 @@ async fn session(
                 let Message::Binary(b) = msg else { continue };
                 match Frame::decode(&b)? {
                     Frame::ClipStart { id, from, prefix } => {
-                        if tray.is_paused() {
-                            continue;
-                        }
                         if inflight.len() >= MAX_INFLIGHT { inflight.clear(); }
                         inflight.insert(id, Incoming::new(from, StreamDecryptor::new(&keys.enc_key, &id, prefix)?, spool_dir.clone()));
                         tray.start_download();
                     }
                     Frame::ClipChunk { id, last, data } => {
                         let Some(inc) = inflight.get_mut(&id) else { continue };
-                        match inc.feed(&data, last, cfg.max_item_bytes) {
+                        let first = inc.meta.is_none();
+                        let result = inc.feed(&data, last, cfg.max_item_bytes);
+                        if first {
+                            let cached = if result.is_ok() && !tray.is_paused() {
+                                let meta = inc.meta.as_ref().unwrap();
+                                let rep = &meta.reps[0];
+                                history.reuse(&meta.digest, meta.reps.iter().map(|r| r.len).sum(),
+                                    &rep.mime, rep.file_name.is_some(), meta.created_unix_ms)?
+                            } else { None };
+                            let receive = result.is_ok() && cached.is_none() && !tray.is_paused();
+                            if !last {
+                                sink.send(Message::binary(Frame::ClipDecision { id, receive }.encode()?)).await?;
+                            }
+                            if !receive {
+                                inflight.remove(&id);
+                                if inflight.is_empty() { tray.end_download(); }
+                                if let Some((item, clip)) = cached {
+                                    if active_id.as_ref() != Some(&item.id) { cb.set(clip); }
+                                    *active_id = Some(item.id);
+                                }
+                                continue;
+                            }
+                        }
+                        match result {
                             Ok(false) => {}
                             Ok(true) => {
                                 let inc = inflight.remove(&id).unwrap();
                                 if inflight.is_empty() { tray.end_download(); }
-                                let (created_ms, from, mut clip) = inc.into_clip();
+                                let (created_ms, from, source, mut clip) = inc.into_clip();
                                 let total = clip.total_bytes();
-                                match history.record(id, created_ms, Direction::Down, from, &mut clip) {
+                                match history.record(id, created_ms, Direction::Down, from, &source, &mut clip) {
                                     Ok(item) => {
                                         *active_id = Some(item.id);
                                         let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
@@ -402,7 +440,10 @@ async fn session(
             }
             res = ipc_listener.accept() => {
                 if let Ok((mut stream, _)) = res {
-                    handle_ipc(&mut stream, cfg, history, cb, active_id).await;
+                    if handle_ipc(&mut stream, cfg, history, cb, active_id).await {
+                        *backoff = 1;
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -415,6 +456,7 @@ async fn send_clip_streaming<S, E>(
     dev: [u8; 16],
     id: [u8; 16],
     created_unix_ms: u64,
+    source: &str,
     clip: &Clip,
 ) -> Result<()>
 where
@@ -429,6 +471,18 @@ where
             .iter()
             .map(|r| Representation { mime: r.mime.clone(), len: r.len, file_name: r.file_name.clone() })
             .collect(),
+        source: source.to_string(),
+        digest: clip.transfer_digest()?,
+        primary_digest: if clip.reps.len() > 1 {
+            let primary = clip.reps.iter().find(|r| r.file_name.is_some())
+                .or_else(|| clip.reps.iter().find(|r| r.mime.starts_with("image/")))
+                .or_else(|| clip.reps.iter().find(|r| !r.mime.starts_with("text/")));
+            if let Some(rep) = primary {
+                let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+                rep.payload.sha256_update(&mut hash)?;
+                hex::encode(sha2::Digest::finalize(hash))
+            } else { String::new() }
+        } else { String::new() },
     };
     let mut remaining: u64 = clip.reps.iter().map(|r| r.len).sum();
 
@@ -499,7 +553,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(v)
             })())
         });
-        send_clip_streaming(&mut collector, &keys, [1u8; 16], id, 12345, clip).await?;
+        send_clip_streaming(&mut collector, &keys, [1u8; 16], id, 12345, "test-linux", clip).await?;
 
         let spool = std::env::temp_dir().join(format!("sy-rt-{}", hex::encode(sy_proto::random_bytes::<6>().unwrap())));
         let (from, prefix) = match &frames[0] {
@@ -514,14 +568,14 @@ mod tests {
             }
         }
         assert!(done);
-        let (_, _, out) = inc.into_clip();
+        let (_, _, _, out) = inc.into_clip();
         let _ = std::fs::remove_dir_all(&spool);
         Ok(out)
     }
 
     #[tokio::test]
     async fn multichunk_disk_spilled_roundtrip() {
-        let big = "你好，SyncClipboard-RE!\n".repeat(10_000); // > 200 KiB -> spills to disk!
+        let big = "你好，SyClip!\n".repeat(20_000); // > 200 KiB -> spills to disk!
         let clip = Clip {
             reps: vec![
                 Rep {
@@ -549,7 +603,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(v)
             })())
         });
-        send_clip_streaming(&mut collector, &keys, [1u8; 16], id, 99, &clip).await.unwrap();
+        send_clip_streaming(&mut collector, &keys, [1u8; 16], id, 99, "test-linux", &clip).await.unwrap();
         let spool = std::env::temp_dir().join(format!("sy-rt2-{}", hex::encode(sy_proto::random_bytes::<6>().unwrap())));
         let (from, prefix) = match &frames[0] {
             Frame::ClipStart { from, prefix, .. } => (*from, *prefix),
@@ -561,7 +615,8 @@ mod tests {
                 inc.feed(data, *last, 1024 * 1024).unwrap();
             }
         }
-        let (_, _, out) = inc.into_clip();
+        let (_, _, source, out) = inc.into_clip();
+        assert_eq!(source, "test-linux");
         assert_eq!(out.reps.len(), 2);
         // Large rep spilled to disk; small rep stayed in memory.
         assert!(matches!(out.reps[0].payload, Payload::File(_)));
@@ -630,9 +685,10 @@ mod tests {
                 Ok::<_, anyhow::Error>((inc_slot, done_flag))
             })())
         });
-        send_clip_streaming(&mut sink, &keys, [2u8; 16], id, 777, &clip).await.unwrap();
+        send_clip_streaming(&mut sink, &keys, [2u8; 16], id, 777, "Pixel-9", &clip).await.unwrap();
         assert!(done);
-        let (_, from, mut out) = inc.unwrap().into_clip();
+        let (_, from, source, mut out) = inc.unwrap().into_clip();
+        assert_eq!(source, "Pixel-9");
         assert_eq!(out.reps.len(), 1);
         assert_eq!(out.reps[0].len, size);
         assert_eq!(out.reps[0].file_name.as_deref(), Some("big.bin"));
@@ -641,10 +697,12 @@ mod tests {
         // Persist into History and verify file lands in files/ with exact size & sha256.
         let mut hist = History::open(&dir.join("h.db"), &dir.join("blobs"), &dir.join("files")).unwrap();
         let orig_sha = clip.content_sha256().unwrap();
-        let item = hist.record(id, 777, Direction::Down, from, &mut out).unwrap();
+        let item = hist.record(id, 777, Direction::Down, from, &source, &mut out).unwrap();
         assert_eq!(item.kind, "file");
         assert_eq!(item.sha256, hex::encode(orig_sha));
-        assert!(item.local_path.as_ref().unwrap().exists());
+        let lp = item.local_path.as_ref().unwrap();
+        assert!(lp.exists());
+        assert!(lp.file_name().unwrap().to_string_lossy().ends_with("-Pixel-9.bin"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -16,9 +16,15 @@ pub const DEFAULT_HISTORY_MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub struct Config {
     /// "ip:port"
     pub server: String,
-    /// Hex SHA-256 of the server certificate (TOFU pin from `sy join`).
+    /// Hex SHA-256 of the server certificate (TOFU pin from `sy register` / `sy join`).
     pub cert_sha256: String,
+    /// Sync circle username (unique per circle on sy-server).
+    #[serde(default)]
+    pub username: String,
     pub device_id: String,
+    /// Human-readable device name used as sync source in filenames & history.
+    #[serde(default = "default_device_name")]
+    pub device_name: String,
     /// Max size of the largest representation of one clipboard item.
     #[serde(default = "default_max_item")]
     pub max_item_bytes: u64,
@@ -47,6 +53,19 @@ fn default_history_max_age_secs() -> u64 {
 }
 fn default_history_max_bytes() -> u64 {
     DEFAULT_HISTORY_MAX_BYTES
+}
+
+pub fn default_device_name() -> String {
+    let mut buf = [0u8; 128];
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0;
+    if ok {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let name = String::from_utf8_lossy(&buf[..len]).trim().to_string();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    "linux".to_string()
 }
 
 fn xdg(var: &str, fallback: &str) -> PathBuf {

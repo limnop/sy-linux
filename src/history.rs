@@ -1,9 +1,9 @@
 //! Local SQLite history + blob/file persistence and retention pruning.
 //!
 //! Layout under `~/.local/share/sy/`:
-//!   history.db                 SQLite (WAL mode)
-//!   blobs/<id>_<idx>.<ext>     Non-file binary/large representations (images, large text)
-//!   files/<id8>/<name>         Copied files (re-exposed via text/uri-list)
+//!   history.db                         SQLite (WAL mode)
+//!   blobs/<YYYYMMDD-HHMMSS>-<src>.<ext> Non-file binary/large representations (images, large text)
+//!   files/<YYYYMMDD-HHMMSS>-<src>.<ext> Copied files (re-exposed via text/uri-list)
 
 use crate::clip::{Clip, INLINE_THRESHOLD, Payload, Rep, sanitize_file_name};
 use crate::config;
@@ -98,6 +98,22 @@ impl History {
         Ok(Self { conn, blobs_dir: blobs_dir.to_path_buf(), files_dir: files_dir.to_path_buf() })
     }
 
+    pub fn reuse(&self, digest: &str, size: u64, mime: &str, file: bool, time: u64) -> Result<Option<(HistoryItem, Clip)>> {
+        for mut item in self.list(i64::MAX as usize)? {
+            if item.total_bytes != size || (item.primary_mime != mime && !(file && item.kind == "file") && item.sha256 != digest) {
+                continue;
+            }
+            let Some(clip) = self.load_clip(&item.id)? else { continue };
+            if clip.reps[0].file_name.is_some() != file ||
+                clip.transfer_digest().ok().as_deref() != Some(digest) { continue; }
+            item.created_ms = self.conn.query_row(
+                "UPDATE items SET created_ms=max(?1,(SELECT max(created_ms)+1 FROM items)) WHERE id=?2 RETURNING created_ms",
+                params![time, item.id], |r| r.get(0))?;
+            return Ok(Some((item, clip)));
+        }
+        Ok(None)
+    }
+
     /// Persist a clip into history. Moves/copies any disk-backed or image/file
     /// representations into permanent `blobs/` or `files/` storage, updating
     /// `clip.reps[i].payload` so callers can keep serving from the permanent path.
@@ -107,38 +123,49 @@ impl History {
         created_ms: u64,
         dir: Direction,
         from_device: [u8; 16],
+        source: &str,
         clip: &mut Clip,
     ) -> Result<HistoryItem> {
+        if let Some(rep) = clip.reps.first() {
+            if let Some((item, saved)) = self.reuse(&clip.transfer_digest()?, clip.total_bytes(),
+                &rep.mime, rep.file_name.is_some(), created_ms)? {
+                for r in &clip.reps {
+                    if let Payload::File(p) = &r.payload {
+                        if p.starts_with(config::spool_dir()) { let _ = std::fs::remove_file(p); }
+                    }
+                }
+                *clip = saved;
+                return Ok(item);
+            }
+        }
         let id_hex = hex::encode(id);
         let dev_hex = hex::encode(from_device);
+        let source_label = if !source.trim().is_empty() {
+            source.trim().to_string()
+        } else {
+            dev_hex[..8].to_string()
+        };
         let sha_hex = hex::encode(clip.content_sha256()?);
         let total_bytes = clip.total_bytes();
         let (kind, primary_mime, preview) = summarize(clip)?;
 
         let mut primary_local_path: Option<PathBuf> = None;
         let mut stored_paths: Vec<Option<PathBuf>> = Vec::with_capacity(clip.reps.len());
-        let mut used_names: Vec<String> = Vec::new();
 
-        for (idx, rep) in clip.reps.iter_mut().enumerate() {
+        for rep in clip.reps.iter_mut() {
             let must_persist_file = rep.file_name.is_some()
                 || rep.mime.starts_with("image/")
                 || rep.len > INLINE_THRESHOLD
                 || matches!(rep.payload, Payload::File(_));
 
             if must_persist_file {
-                let dest = if let Some(raw_name) = &rep.file_name {
-                    let sub = self.files_dir.join(&id_hex[..8]);
-                    std::fs::create_dir_all(&sub)?;
-                    let mut name = sanitize_file_name(raw_name);
-                    if used_names.contains(&name) {
-                        name = format!("{idx}_{name}");
-                    }
-                    used_names.push(name.clone());
-                    sub.join(name)
-                } else {
-                    let ext = mime_ext(&rep.mime);
-                    self.blobs_dir.join(format!("{id_hex}_{idx}.{ext}"))
-                };
+                let ext = rep
+                    .file_name
+                    .as_deref()
+                    .and_then(extract_ext)
+                    .unwrap_or_else(|| mime_ext(&rep.mime).to_string());
+                let target_dir = if rep.file_name.is_some() { &self.files_dir } else { &self.blobs_dir };
+                let dest = unique_synced_path(target_dir, created_ms, &source_label, &ext);
                 persist_payload(&rep.payload, &dest)?;
                 rep.payload = Payload::File(dest.clone());
                 if primary_local_path.is_none()
@@ -161,7 +188,7 @@ impl History {
                 &id_hex,
                 created_ms as i64,
                 dir.as_str(),
-                &dev_hex,
+                &source_label,
                 &kind,
                 &primary_mime,
                 &preview,
@@ -188,7 +215,7 @@ impl History {
             id: id_hex,
             created_ms,
             direction: dir,
-            from_device: dev_hex,
+            from_device: source_label,
             kind,
             primary_mime,
             preview,
@@ -372,6 +399,65 @@ fn persist_payload(payload: &Payload, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn fmt_timestamp_compact(ms: u64) -> String {
+    let secs = (ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+fn sanitize_source_label(raw: &str) -> String {
+    let s: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches(['_', '-']);
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.chars().take(32).collect()
+    }
+}
+
+fn extract_ext(raw_name: &str) -> Option<String> {
+    let clean = sanitize_file_name(raw_name);
+    let (_, ext) = clean.rsplit_once('.')?;
+    let ext: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
+    if ext.is_empty() { None } else { Some(ext.to_ascii_lowercase()) }
+}
+
+fn unique_synced_path(dir: &Path, created_ms: u64, source: &str, ext: &str) -> PathBuf {
+    let ts = fmt_timestamp_compact(created_ms);
+    let src = sanitize_source_label(source);
+    let base = format!("{ts}-{src}");
+    let first = dir.join(format!("{base}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=10_000 {
+        let cand = dir.join(format!("{base}-{n}.{ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dir.join(format!("{base}-{}.{}", created_ms % 1000, ext))
+}
+
 fn mime_ext(mime: &str) -> &'static str {
     match mime.split(';').next().unwrap_or("").trim() {
         "image/png" => "png",
@@ -426,6 +512,31 @@ mod tests {
     }
 
     #[test]
+    fn reuse_renamed_file_and_reject_stale_copy() {
+        let (dir, mut h) = tmp_history();
+        let make = |name: &str| Clip { reps: vec![Rep {
+            mime: "application/octet-stream".into(), len: 3, file_name: Some(name.into()),
+            payload: Payload::Mem(Arc::new(b"abc".to_vec())),
+        }] };
+        let original = h.record([1;16], 100, Direction::Down, [0;16], "a", &mut make("one")).unwrap();
+        let mut other = make("other");
+        other.reps[0].payload = Payload::Mem(Arc::new(b"xyz".to_vec()));
+        h.record([2;16], 200, Direction::Down, [0;16], "a", &mut other).unwrap();
+        let mut renamed = make("two");
+        let digest = renamed.transfer_digest().unwrap();
+        let reused = h.record([3;16], 99, Direction::Up, [0;16], "b", &mut renamed).unwrap();
+        assert_eq!(reused.local_path, original.local_path);
+        assert_eq!(h.list(1).unwrap()[0].id, original.id);
+        assert_eq!(std::fs::read_dir(&h.files_dir).unwrap().count(), 2);
+        let path = original.local_path.unwrap();
+        std::fs::write(&path, b"def").unwrap();
+        assert!(h.reuse(&digest, 3, "application/octet-stream", true, 300).unwrap().is_none());
+        std::fs::remove_file(path).unwrap();
+        assert!(h.reuse(&digest, 3, "application/octet-stream", true, 300).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn record_load_and_prune() {
         let (dir, mut h) = tmp_history();
         let now = now_ms();
@@ -439,7 +550,7 @@ mod tests {
                 payload: Payload::Mem(Arc::new(b"hello".to_vec())),
             }],
         };
-        let it1 = h.record([1; 16], now - 10_000, Direction::Up, [9; 16], &mut c1).unwrap();
+        let it1 = h.record([1; 16], now - 10_000, Direction::Up, [9; 16], "arch", &mut c1).unwrap();
         assert_eq!(it1.kind, "text");
         assert!(it1.local_path.is_none());
 
@@ -452,10 +563,12 @@ mod tests {
                 payload: Payload::Mem(Arc::new(vec![0x89, b'P', b'N', b'G', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])),
             }],
         };
-        let it2 = h.record([2; 16], now - 5_000, Direction::Down, [8; 16], &mut c2).unwrap();
+        let it2 = h.record([2; 16], now - 5_000, Direction::Down, [8; 16], "Pixel-9", &mut c2).unwrap();
         assert_eq!(it2.kind, "image");
         let img_path = it2.local_path.clone().unwrap();
         assert!(img_path.exists());
+        let img_name = img_path.file_name().unwrap().to_string_lossy();
+        assert!(img_name.ends_with("-Pixel-9.png"), "unexpected img_name: {img_name}");
 
         // 3. File item (persisted to files/)
         let mut c3 = Clip {
@@ -466,11 +579,12 @@ mod tests {
                 payload: Payload::Mem(Arc::new(b"0123456789".to_vec())),
             }],
         };
-        let it3 = h.record([3; 16], now, Direction::Down, [8; 16], &mut c3).unwrap();
+        let it3 = h.record([3; 16], now, Direction::Down, [8; 16], "Pixel-9", &mut c3).unwrap();
         assert_eq!(it3.kind, "file");
         let file_path = it3.local_path.clone().unwrap();
         assert!(file_path.exists());
-        assert!(file_path.ends_with("doc.txt"));
+        let file_name = file_path.file_name().unwrap().to_string_lossy();
+        assert!(file_name.ends_with("-Pixel-9.txt"), "unexpected file_name: {file_name}");
 
         assert_eq!(h.list(10).unwrap().len(), 3);
         let loaded = h.load_clip(&it3.id).unwrap().unwrap();

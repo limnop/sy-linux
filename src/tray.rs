@@ -85,16 +85,16 @@ struct SyTray {
 
 impl ksni::Tray for SyTray {
     fn id(&self) -> String {
-        "sy-re".into()
+        "syclip".into()
     }
 
     fn title(&self) -> String {
         match self.state {
-            VisualState::Disconnected => "sy-RE (未连接)".into(),
-            VisualState::Idle => "sy-RE (已连接)".into(),
-            VisualState::Paused => "sy-RE (已暂停)".into(),
-            VisualState::Uploading(_) => "sy-RE (上传中...)".into(),
-            VisualState::Downloading(_) => "sy-RE (下载中...)".into(),
+            VisualState::Disconnected => "SyClip (未连接)".into(),
+            VisualState::Idle => "SyClip (已连接)".into(),
+            VisualState::Paused => "SyClip (已暂停)".into(),
+            VisualState::Uploading(_) => "SyClip (上传中...)".into(),
+            VisualState::Downloading(_) => "SyClip (下载中...)".into(),
         }
     }
 
@@ -277,7 +277,11 @@ fn apply_msg(
 }
 
 fn spawn_tui_terminal() {
-    let exe = std::env::current_exe().unwrap_or_else(|_| "sy".into());
+    // After an atomic upgrade /proc/self/exe points to "... (deleted)".
+    let exe = std::env::current_exe().ok().filter(|p| p.is_file())
+        .or_else(|| std::env::args_os().next().map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_file()))
+        .unwrap_or_else(|| "sy".into());
     let mut candidates: Vec<String> = Vec::new();
     if let Ok(t) = std::env::var("TERMINAL") {
         if !t.is_empty() {

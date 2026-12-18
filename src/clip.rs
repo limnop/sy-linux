@@ -89,6 +89,16 @@ impl Clip {
         !self.reps.is_empty() && self.reps.iter().all(|r| r.file_name.is_some())
     }
 
+    // A synced file can be renamed when saved. Compare its bytes independently.
+    pub fn transfer_digest(&self) -> Result<String> {
+        if let [rep] = self.reps.as_slice() {
+            let mut hash = Sha256::new();
+            rep.payload.sha256_update(&mut hash)?;
+            return Ok(hex::encode(hash.finalize()));
+        }
+        Ok(hex::encode(self.content_sha256()?))
+    }
+
     pub fn content_sha256(&self) -> Result<[u8; 32]> {
         let mut h = Sha256::new();
         for r in &self.reps {

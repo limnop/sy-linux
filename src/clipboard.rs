@@ -69,6 +69,7 @@ fn set_nonblock(fd: &OwnedFd) {
 
 /// Prepared MIME -> Payload map served by an active ExtDataControlSourceV1.
 struct ServedSource {
+    convert_png: bool,
     entries: Vec<(String, Payload)>,
 }
 
@@ -201,9 +202,19 @@ fn prepare_served(clip: &Clip) -> ServedSource {
                 entries.push(((*m).to_string(), plain_payload.clone()));
             }
         }
-        return ServedSource { entries };
+        return ServedSource { entries, convert_png: false };
     }
 
+    let mut convert_png = false;
+    // Some paste targets only request PNG. Convert on the send thread,
+    // keeping the original encoding available and the Wayland loop responsive.
+    if !clip.reps.iter().any(|r| r.mime == "image/png") {
+        if let Some(r) = clip.reps.iter().find(|r| matches!(r.mime.as_str(),
+            "image/jpeg" | "image/webp" | "image/gif" | "image/bmp")) {
+            convert_png = true;
+            entries.push(("image/png".into(), r.payload.clone()));
+        }
+    }
     for r in &clip.reps {
         if TEXT_MIMES.contains(&r.mime.as_str()) {
             for m in TEXT_MIMES {
@@ -215,7 +226,7 @@ fn prepare_served(clip: &Clip) -> ServedSource {
             entries.push((r.mime.clone(), r.payload.clone()));
         }
     }
-    ServedSource { entries }
+    ServedSource { entries, convert_png }
 }
 
 /// Select which MIMEs from a Wayland offer to read and what canonical MIME name to store.
@@ -483,10 +494,16 @@ impl Dispatch<ExtDataControlSourceV1, ()> for State {
                 let payload = s
                     .sources
                     .get(&src.id())
-                    .and_then(|c| c.entries.iter().find(|(m, _)| *m == mime_type).map(|(_, p)| p.clone()));
+                    .and_then(|c| c.entries.iter().find(|(m, _)| *m == mime_type).map(|(_, p)| (p.clone(), c.convert_png && mime_type == "image/png")));
                 std::thread::spawn(move || {
                     let mut out = File::from(fd);
-                    if let Some(p) = payload {
+                    if let Some((p, convert)) = payload {
+                        if convert {
+                            if let Err(e) = write_png(&p, out) {
+                                debug!("PNG clipboard conversion: {e:#}");
+                            }
+                            return;
+                        }
                         match p {
                             Payload::Mem(d) => {
                                 let _ = out.write_all(&d);
@@ -506,5 +523,53 @@ impl Dispatch<ExtDataControlSourceV1, ()> for State {
             }
             _ => {}
         }
+    }
+}
+
+fn write_png(payload: &Payload, out: impl Write) -> Result<()> {
+    use image::ImageEncoder;
+    let img = match payload {
+        Payload::File(path) => image::ImageReader::open(path)?.with_guessed_format()?.decode()?,
+        Payload::Mem(data) => image::load_from_memory(data)?,
+    }.into_rgba8();
+    image::codecs::png::PngEncoder::new(out).write_image(
+        &img, img.width(), img.height(), image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_offers_decodable_png_and_preserves_original() {
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode(&[23, 45, 67], 1, 1, image::ExtendedColorType::Rgb8).unwrap();
+        let mut clip = Clip { reps: vec![Rep {
+            mime: "image/jpeg".into(),
+            len: bytes.len() as u64,
+            file_name: None,
+            payload: Payload::Mem(Arc::new(bytes.clone())),
+        }] };
+        let served = prepare_served(&clip);
+        assert!(served.convert_png);
+        assert_eq!(served.entries[0].0, "image/png");
+        assert_eq!(served.entries[1].0, "image/jpeg");
+        assert_eq!(served.entries[1].1.read_prefix(bytes.len()).unwrap(), bytes);
+        let mut png = Vec::new();
+        write_png(&served.entries[0].1, &mut png).unwrap();
+        assert_eq!(image::guess_format(&png).unwrap(), image::ImageFormat::Png);
+        assert_eq!(image::load_from_memory(&png).unwrap().width(), 1);
+        clip.reps.push(Rep {
+            mime: "image/png".into(),
+            len: png.len() as u64,
+            file_name: None,
+            payload: Payload::Mem(Arc::new(png)),
+        });
+        let served = prepare_served(&clip);
+        assert!(!served.convert_png);
+        assert_eq!(served.entries.iter().filter(|(m, _)| m == "image/png").count(), 1);
     }
 }

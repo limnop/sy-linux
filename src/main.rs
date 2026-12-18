@@ -12,21 +12,27 @@ use anyhow::{Result, bail};
 use std::io::Write;
 
 const USAGE: &str = "usage:
-  sy                    open the interactive history TUI
-  sy tui                open the interactive history TUI
-  sy join <ip:port>     pair this device with a sy-server
-  sy daemon             run the background sync daemon
-  sy history [limit]    list recent local clipboard history";
+  sy                               open the interactive history TUI
+  sy tui                           open the interactive history TUI
+  sy register <ip:port> <username> create a new sync circle (outputs Aegis TOTP secret)
+  sy join <ip:port> <username>     join an existing sync circle with Aegis 6-digit code
+  sy daemon                        run the background sync daemon
+  sy history [limit]               list recent local clipboard history";
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         None | Some("tui") => tui::run(),
-        Some("join") => {
-            let Some(addr) = args.get(2) else { bail!("{USAGE}") };
+        Some("register") => {
+            let (Some(addr), Some(user)) = (args.get(2), args.get(3)) else { bail!("{USAGE}") };
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-            rt.block_on(join(addr))
+            rt.block_on(register(addr, user))
+        }
+        Some("join") => {
+            let (Some(addr), Some(user)) = (args.get(2), args.get(3)) else { bail!("{USAGE}") };
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            rt.block_on(join(addr, user))
         }
         Some("daemon") => {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -62,10 +68,12 @@ fn show_history(limit: usize) -> Result<()> {
     Ok(())
 }
 
-async fn join(addr: &str) -> Result<()> {
-    let (mut ws, fp) = net::connect(addr, None).await?;
+fn confirm_server_fp(fp: &[u8; 32]) -> Result<()> {
     println!("Server certificate SHA-256:\n  {}", hex::encode(fp));
     println!("(compare with `sy-server fingerprint` on the server)");
+    if std::env::var("SY_TRUST_CERT").ok().as_deref() == Some("1") {
+        return Ok(());
+    }
     print!("Trust this server? [y/N] ");
     std::io::stdout().flush()?;
     let mut ans = String::new();
@@ -73,18 +81,26 @@ async fn join(addr: &str) -> Result<()> {
     if !ans.trim().eq_ignore_ascii_case("y") {
         bail!("aborted");
     }
+    Ok(())
+}
+
+async fn register(addr: &str, raw_user: &str) -> Result<()> {
+    let username = sy_proto::validate_username(raw_user).map_err(|e| anyhow::anyhow!(e))?;
+    let (mut ws, fp) = net::connect(addr, None).await?;
+    confirm_server_fp(&fp)?;
     let device: [u8; 16] = sy_proto::random_bytes()?;
-    let (salt, nonce) = net::hello(&mut ws, device).await?;
-    let pw = match std::env::var("SY_PASSWORD") { Ok(p) => p, Err(_) => rpassword::prompt_password("Sync password: ")? };
-    eprintln!("Deriving keys (Argon2id)...");
-    let keys = sy_proto::Keys::derive(pw.as_bytes(), &salt)?;
-    net::auth(&mut ws, &keys.auth_key, &nonce, device).await?;
+    let dev_name = config::default_device_name();
+    let _nonce = net::hello(&mut ws, device).await?;
+    let (device_token, enc_key, totp_secret, otpauth_uri) = net::register(&mut ws, &username, &dev_name).await?;
     let _ = ws.close(None).await;
+    let keys = sy_proto::Keys { auth_key: device_token, enc_key };
     config::save_keys(&keys)?;
     let cfg = config::Config {
         server: addr.to_string(),
         cert_sha256: hex::encode(fp),
+        username: username.clone(),
         device_id: hex::encode(device),
+        device_name: dev_name,
         max_item_bytes: config::DEFAULT_MAX_ITEM,
         sync_primary: false,
         history_max_items: config::DEFAULT_HISTORY_MAX_ITEMS,
@@ -92,6 +108,48 @@ async fn join(addr: &str) -> Result<()> {
         history_max_bytes: config::DEFAULT_HISTORY_MAX_BYTES,
     };
     cfg.save()?;
-    println!("Joined. Config: {}", config::config_dir().join("config.toml").display());
+    println!("\nRegistered new sync circle: {username}");
+    println!("Aegis TOTP Secret: {totp_secret}");
+    println!("Aegis otpauth URI: {otpauth_uri}");
+    println!("(Import this secret into Aegis to join other devices!)");
+    println!("Config: {}", config::config_dir().join("config.toml").display());
+    Ok(())
+}
+
+async fn join(addr: &str, raw_user: &str) -> Result<()> {
+    let username = sy_proto::validate_username(raw_user).map_err(|e| anyhow::anyhow!(e))?;
+    let (mut ws, fp) = net::connect(addr, None).await?;
+    confirm_server_fp(&fp)?;
+    let code = match std::env::var("SY_TOTP") {
+        Ok(c) => c,
+        Err(_) => {
+            print!("Aegis 6-digit code for '{username}': ");
+            std::io::stdout().flush()?;
+            let mut s = String::new();
+            std::io::stdin().read_line(&mut s)?;
+            s.trim().to_string()
+        }
+    };
+    let device: [u8; 16] = sy_proto::random_bytes()?;
+    let dev_name = config::default_device_name();
+    let _nonce = net::hello(&mut ws, device).await?;
+    let (device_token, enc_key) = net::join_circle(&mut ws, &username, &code, &dev_name).await?;
+    let _ = ws.close(None).await;
+    let keys = sy_proto::Keys { auth_key: device_token, enc_key };
+    config::save_keys(&keys)?;
+    let cfg = config::Config {
+        server: addr.to_string(),
+        cert_sha256: hex::encode(fp),
+        username: username.clone(),
+        device_id: hex::encode(device),
+        device_name: dev_name,
+        max_item_bytes: config::DEFAULT_MAX_ITEM,
+        sync_primary: false,
+        history_max_items: config::DEFAULT_HISTORY_MAX_ITEMS,
+        history_max_age_secs: config::DEFAULT_HISTORY_MAX_AGE_SECS,
+        history_max_bytes: config::DEFAULT_HISTORY_MAX_BYTES,
+    };
+    cfg.save()?;
+    println!("Joined circle '{username}'. Config: {}", config::config_dir().join("config.toml").display());
     Ok(())
 }
