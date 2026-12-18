@@ -1,29 +1,44 @@
-//! syd: background sync loop (clipboard <-> relay).
+//! syd: background sync loop (clipboard <-> relay <-> local history).
+//!
+//! Streams 64 KiB chunks directly between disk-backed payloads and WebSocket
+//! frames so daemon RSS stays well below 30 MiB even for 20 MiB items.
 
-use crate::clipboard::{self, Clip, TEXT_MIMES};
+use crate::clip::{Clip, INLINE_THRESHOLD, Payload, Rep, new_spool_path};
+use crate::clipboard;
 use crate::config::{self, Config};
+use crate::history::{Direction, History};
 use crate::net;
 use anyhow::{Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use log::{info, warn};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sy_proto::{CHUNK_SIZE, ClipMeta, Frame, Keys, Representation, StreamDecryptor, StreamEncryptor};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::Message;
 
 const MAX_INFLIGHT: usize = 4;
+const MAX_REPS_PER_ITEM: usize = 32;
 
 pub async fn run() -> Result<()> {
     let cfg = Config::load()?;
     let keys = config::load_keys()?;
+    let spool_dir = config::spool_dir();
+    cleanup_spool_dir(&spool_dir);
+    let mut history = History::open_default()?;
+    let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, None);
+
     let (ltx, mut lrx) = tokio::sync::mpsc::unbounded_channel();
-    let cb = clipboard::spawn(ltx, cfg.max_item_bytes)?;
+    let cb = clipboard::spawn(ltx, cfg.max_item_bytes, cfg.sync_primary, spool_dir.clone())?;
     info!("clipboard monitor started; server {}", cfg.server);
+    let mut active_id: Option<String> = None;
     let mut backoff = 1u64;
     loop {
-        match session(&cfg, &keys, &mut lrx, &cb, &mut backoff).await {
+        match session(&cfg, &keys, &mut lrx, &cb, &mut history, &spool_dir, &mut active_id, &mut backoff).await {
             Ok(()) => info!("disconnected"),
             Err(e) => warn!("session: {e:#}"),
         }
@@ -32,52 +47,233 @@ pub async fn run() -> Result<()> {
     }
 }
 
-struct Incoming {
-    dec: StreamDecryptor,
-    meta: Option<ClipMeta>,
-    expect: u64,
-    buf: Vec<u8>,
+fn cleanup_spool_dir(dir: &PathBuf) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
-async fn session(cfg: &Config, keys: &Keys, lrx: &mut UnboundedReceiver<Clip>, cb: &clipboard::ClipboardHandle, backoff: &mut u64) -> Result<()> {
+fn discard_spool(clip: &Clip, spool_dir: &PathBuf) {
+    for r in &clip.reps {
+        if let Payload::File(p) = &r.payload {
+            if p.starts_with(spool_dir) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+struct Incoming {
+    from: [u8; 16],
+    dec: StreamDecryptor,
+    meta: Option<ClipMeta>,
+    cur_rep: usize,
+    cur_written: u64,
+    cur_mem: Vec<u8>,
+    cur_file: Option<(PathBuf, File)>,
+    done_reps: Vec<Rep>,
+    spool_dir: PathBuf,
+    finished: bool,
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Some((p, f)) = self.cur_file.take() {
+            drop(f);
+            let _ = std::fs::remove_file(p);
+        }
+        for r in &self.done_reps {
+            if let Payload::File(p) = &r.payload {
+                if p.starts_with(&self.spool_dir) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+}
+
+impl Incoming {
+    fn new(from: [u8; 16], dec: StreamDecryptor, spool_dir: PathBuf) -> Self {
+        Self {
+            from,
+            dec,
+            meta: None,
+            cur_rep: 0,
+            cur_written: 0,
+            cur_mem: Vec::new(),
+            cur_file: None,
+            done_reps: Vec::new(),
+            spool_dir,
+            finished: false,
+        }
+    }
+
+    fn advance_empty_reps(&mut self) {
+        let Some(meta) = &self.meta else { return };
+        while self.cur_rep < meta.reps.len() && meta.reps[self.cur_rep].len == 0 {
+            let r = &meta.reps[self.cur_rep];
+            self.done_reps.push(Rep {
+                mime: r.mime.clone(),
+                len: 0,
+                file_name: r.file_name.clone(),
+                payload: Payload::Mem(Arc::new(Vec::new())),
+            });
+            self.cur_rep += 1;
+        }
+    }
+
+    /// Returns Ok(true) when the item is complete.
+    fn feed(&mut self, data: &[u8], last: bool, max: u64) -> Result<bool> {
+        let pt = self.dec.open(data, last)?;
+        if self.meta.is_none() {
+            let meta = ClipMeta::decode(&pt)?;
+            if meta.reps.is_empty() || meta.reps.len() > MAX_REPS_PER_ITEM {
+                bail!("invalid representation count {}", meta.reps.len());
+            }
+            if meta.reps.iter().any(|r| r.len > max) {
+                bail!("item representation exceeds local size limit ({max} B)");
+            }
+            self.meta = Some(meta);
+            self.advance_empty_reps();
+        } else {
+            let mut slice = pt.as_slice();
+            while !slice.is_empty() {
+                let meta = self.meta.as_ref().unwrap();
+                if self.cur_rep >= meta.reps.len() {
+                    bail!("more data than announced");
+                }
+                let r = &meta.reps[self.cur_rep];
+                let need = (r.len - self.cur_written) as usize;
+                let take = slice.len().min(need);
+                if r.len > INLINE_THRESHOLD {
+                    if self.cur_file.is_none() {
+                        let p = new_spool_path(&self.spool_dir, "dl")?;
+                        let f = File::create(&p)?;
+                        self.cur_file = Some((p, f));
+                    }
+                    self.cur_file.as_mut().unwrap().1.write_all(&slice[..take])?;
+                } else {
+                    self.cur_mem.extend_from_slice(&slice[..take]);
+                }
+                self.cur_written += take as u64;
+                slice = &slice[take..];
+
+                if self.cur_written == r.len {
+                    let payload = if let Some((p, f)) = self.cur_file.take() {
+                        drop(f);
+                        Payload::File(p)
+                    } else {
+                        Payload::Mem(Arc::new(std::mem::take(&mut self.cur_mem)))
+                    };
+                    self.done_reps.push(Rep {
+                        mime: r.mime.clone(),
+                        len: r.len,
+                        file_name: r.file_name.clone(),
+                        payload,
+                    });
+                    self.cur_written = 0;
+                    self.cur_rep += 1;
+                    self.advance_empty_reps();
+                }
+            }
+        }
+
+        if last {
+            let expected = self.meta.as_ref().map(|m| m.reps.len()).unwrap_or(0);
+            if self.cur_rep != expected {
+                bail!("truncated item (got {}/{expected} reps)", self.cur_rep);
+            }
+        }
+        Ok(last)
+    }
+
+    fn into_clip(mut self) -> (u64, [u8; 16], Clip) {
+        self.finished = true;
+        let meta = self.meta.take().unwrap();
+        let reps = std::mem::take(&mut self.done_reps);
+        (meta.created_unix_ms, self.from, Clip { reps })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session(
+    cfg: &Config,
+    keys: &Keys,
+    lrx: &mut UnboundedReceiver<Clip>,
+    cb: &clipboard::ClipboardHandle,
+    history: &mut History,
+    spool_dir: &PathBuf,
+    active_id: &mut Option<String>,
+    backoff: &mut u64,
+) -> Result<()> {
     let dev = cfg.device_id()?;
-    let (mut ws, _) = net::connect(&cfg.server, Some(cfg.cert_pin()?)).await?;
+    let (ws, _) = net::connect(&cfg.server, Some(cfg.cert_pin()?)).await?;
+    let mut ws = ws;
     let (_, nonce) = net::hello(&mut ws, dev).await?;
     net::auth(&mut ws, &keys.auth_key, &nonce, dev).await?;
     info!("connected to {}", cfg.server);
     *backoff = 1;
     // 丢弃不补: anything copied while offline is not sent.
-    while lrx.try_recv().is_ok() {}
+    while let Ok(stale) = lrx.try_recv() {
+        discard_spool(&stale, spool_dir);
+    }
 
     let (mut sink, mut stream) = ws.split();
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     ping.tick().await;
+    let mut prune_tick = tokio::time::interval(Duration::from_secs(600));
+    prune_tick.tick().await;
     let mut inflight: HashMap<[u8; 16], Incoming> = HashMap::new();
+
     loop {
         tokio::select! {
             clip = lrx.recv() => {
-                let Some(clip) = clip else { bail!("clipboard thread gone") };
-                for f in encrypt_clip(keys, dev, &clip)? {
-                    sink.send(Message::binary(f.encode()?)).await?;
+                let Some(mut clip) = clip else { bail!("clipboard thread gone") };
+                let id: [u8; 16] = sy_proto::random_bytes()?;
+                let created_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+                if let Err(e) = send_clip_streaming(&mut sink, keys, dev, id, created_ms, &clip).await {
+                    discard_spool(&clip, spool_dir);
+                    return Err(e);
                 }
-                info!("↑ sent {} bytes", clip.reps.iter().map(|r| r.1.len()).sum::<usize>());
+                let total = clip.total_bytes();
+                match history.record(id, created_ms, Direction::Up, dev, &mut clip) {
+                    Ok(item) => {
+                        *active_id = Some(item.id);
+                        let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
+                    }
+                    Err(e) => warn!("history record (up): {e:#}"),
+                }
+                info!("↑ sent {} rep(s), {total} bytes", clip.reps.len());
             }
             msg = tokio::time::timeout(Duration::from_secs(90), stream.next()) => {
                 let msg = match msg { Err(_) => bail!("server idle timeout"), Ok(None) => return Ok(()), Ok(Some(m)) => m? };
                 let Message::Binary(b) = msg else { continue };
                 match Frame::decode(&b)? {
-                    Frame::ClipStart { id, prefix, .. } => {
+                    Frame::ClipStart { id, from, prefix } => {
                         if inflight.len() >= MAX_INFLIGHT { inflight.clear(); }
-                        inflight.insert(id, Incoming { dec: StreamDecryptor::new(&keys.enc_key, &id, prefix)?, meta: None, expect: 0, buf: Vec::new() });
+                        inflight.insert(id, Incoming::new(from, StreamDecryptor::new(&keys.enc_key, &id, prefix)?, spool_dir.clone()));
                     }
                     Frame::ClipChunk { id, last, data } => {
                         let Some(inc) = inflight.get_mut(&id) else { continue };
-                        match feed(inc, &data, last, cfg.max_item_bytes) {
+                        match inc.feed(&data, last, cfg.max_item_bytes) {
                             Ok(false) => {}
                             Ok(true) => {
                                 let inc = inflight.remove(&id).unwrap();
-                                let clip = assemble(inc)?;
-                                info!("↓ received {} bytes", clip.reps.first().map(|r| r.1.len()).unwrap_or(0));
+                                let (created_ms, from, mut clip) = inc.into_clip();
+                                let total = clip.total_bytes();
+                                match history.record(id, created_ms, Direction::Down, from, &mut clip) {
+                                    Ok(item) => {
+                                        *active_id = Some(item.id);
+                                        let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
+                                    }
+                                    Err(e) => warn!("history record (down): {e:#}"),
+                                }
+                                info!("↓ received {} rep(s), {total} bytes", clip.reps.len());
                                 cb.set(clip);
                             }
                             Err(e) => { warn!("dropping incoming item: {e:#}"); inflight.remove(&id); }
@@ -90,113 +286,254 @@ async fn session(cfg: &Config, keys: &Keys, lrx: &mut UnboundedReceiver<Clip>, c
             _ = ping.tick() => {
                 sink.send(Message::binary(Frame::Ping.encode()?)).await?;
             }
-        }
-    }
-}
-
-/// Returns Ok(true) when the item is complete.
-fn feed(inc: &mut Incoming, data: &[u8], last: bool, max: u64) -> Result<bool> {
-    let pt = inc.dec.open(data, last)?;
-    if inc.meta.is_none() {
-        let meta = ClipMeta::decode(&pt)?;
-        if meta.reps.iter().any(|r| r.len > max) {
-            bail!("item exceeds local size limit");
-        }
-        inc.expect = meta.reps.iter().map(|r| r.len).sum();
-        inc.meta = Some(meta);
-    } else {
-        if inc.buf.len() as u64 + pt.len() as u64 > inc.expect {
-            bail!("more data than announced");
-        }
-        inc.buf.extend_from_slice(&pt);
-    }
-    if last && inc.buf.len() as u64 != inc.expect {
-        bail!("truncated item");
-    }
-    Ok(last)
-}
-
-fn assemble(inc: Incoming) -> Result<Clip> {
-    let meta = inc.meta.unwrap();
-    let mut reps = Vec::new();
-    let mut off = 0usize;
-    for r in meta.reps {
-        let d = Arc::new(inc.buf[off..off + r.len as usize].to_vec());
-        off += r.len as usize;
-        if TEXT_MIMES.contains(&r.mime.as_str()) {
-            for m in TEXT_MIMES {
-                if !reps.iter().any(|(x, _): &(String, _)| x == m) {
-                    reps.push((m.to_string(), d.clone()));
+            _ = prune_tick.tick() => {
+                if let Ok(n) = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref()) {
+                    if n > 0 {
+                        info!("pruned {n} expired history item(s)");
+                    }
                 }
             }
-        } else {
-            reps.push((r.mime, d));
         }
     }
-    Ok(Clip { reps })
 }
 
-fn encrypt_clip(keys: &Keys, dev: [u8; 16], clip: &Clip) -> Result<Vec<Frame>> {
-    let id: [u8; 16] = sy_proto::random_bytes()?;
+async fn send_clip_streaming<S, E>(
+    sink: &mut S,
+    keys: &Keys,
+    dev: [u8; 16],
+    id: [u8; 16],
+    created_unix_ms: u64,
+    clip: &Clip,
+) -> Result<()>
+where
+    S: futures_util::Sink<Message, Error = E> + Unpin,
+    E: Into<anyhow::Error>,
+{
     let (mut enc, prefix) = StreamEncryptor::new(&keys.enc_key, &id)?;
     let meta = ClipMeta {
-        created_unix_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64,
-        reps: clip.reps.iter().map(|(m, d)| Representation { mime: m.clone(), len: d.len() as u64, file_name: None }).collect(),
+        created_unix_ms,
+        reps: clip
+            .reps
+            .iter()
+            .map(|r| Representation { mime: r.mime.clone(), len: r.len, file_name: r.file_name.clone() })
+            .collect(),
     };
-    let body: Vec<&[u8]> = clip.reps.iter().flat_map(|(_, d)| d.chunks(CHUNK_SIZE)).collect();
-    let mut frames = vec![Frame::ClipStart { id, from: dev, prefix }];
-    frames.push(Frame::ClipChunk { id, last: body.is_empty(), data: enc.seal(&meta.encode()?, body.is_empty())? });
-    let n = body.len();
-    for (i, c) in body.into_iter().enumerate() {
-        frames.push(Frame::ClipChunk { id, last: i + 1 == n, data: enc.seal(c, i + 1 == n)? });
+    let mut remaining: u64 = clip.reps.iter().map(|r| r.len).sum();
+
+    sink.send(Message::binary(Frame::ClipStart { id, from: dev, prefix }.encode()?))
+        .await
+        .map_err(Into::into)?;
+
+    let meta_last = remaining == 0;
+    let meta_ct = enc.seal(&meta.encode()?, meta_last)?;
+    sink.send(Message::binary(Frame::ClipChunk { id, last: meta_last, data: meta_ct }.encode()?))
+        .await
+        .map_err(Into::into)?;
+
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    for rep in &clip.reps {
+        if rep.len == 0 {
+            continue;
+        }
+        let mut reader = match rep.payload.open_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = sink.send(Message::binary(Frame::ClipAbort { id }.encode()?)).await;
+                return Err(e);
+            }
+        };
+        let mut rep_left = rep.len;
+        while rep_left > 0 {
+            let want = (rep_left as usize).min(CHUNK_SIZE);
+            let mut filled = 0;
+            while filled < want {
+                let n = reader.read(&mut buf[filled..want])?;
+                if n == 0 {
+                    let _ = sink.send(Message::binary(Frame::ClipAbort { id }.encode()?)).await;
+                    bail!("source payload shorter than announced ({} < {})", rep.len - rep_left + filled as u64, rep.len);
+                }
+                filled += n;
+            }
+            rep_left -= filled as u64;
+            remaining -= filled as u64;
+            let last = remaining == 0;
+            let ct = enc.seal(&buf[..filled], last)?;
+            sink.send(Message::binary(Frame::ClipChunk { id, last, data: ct }.encode()?))
+                .await
+                .map_err(Into::into)?;
+        }
     }
-    Ok(frames)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::sink;
 
     fn test_keys() -> Keys {
         Keys::from_bytes(&[0x42u8; 64])
     }
 
-    fn roundtrip(clip: &Clip, max: u64) -> Result<Clip> {
+    async fn roundtrip(clip: &Clip, max: u64) -> Result<Clip> {
         let keys = test_keys();
-        let frames = encrypt_clip(&keys, [1u8; 16], clip)?;
-        let (id, prefix) = match &frames[0] {
-            Frame::ClipStart { id, prefix, .. } => (*id, *prefix),
+        let id = [7u8; 16];
+        let mut frames = Vec::new();
+        let mut collector = sink::unfold(&mut frames, |v, msg: Message| {
+            std::future::ready((|| {
+                if let Message::Binary(b) = msg {
+                    v.push(Frame::decode(&b)?);
+                }
+                Ok::<_, anyhow::Error>(v)
+            })())
+        });
+        send_clip_streaming(&mut collector, &keys, [1u8; 16], id, 12345, clip).await?;
+
+        let spool = std::env::temp_dir().join(format!("sy-rt-{}", hex::encode(sy_proto::random_bytes::<6>().unwrap())));
+        let (from, prefix) = match &frames[0] {
+            Frame::ClipStart { from, prefix, .. } => (*from, *prefix),
             _ => panic!("expected ClipStart"),
         };
-        let mut inc = Incoming {
-            dec: StreamDecryptor::new(&keys.enc_key, &id, prefix)?,
-            meta: None,
-            expect: 0,
-            buf: Vec::new(),
-        };
+        let mut inc = Incoming::new(from, StreamDecryptor::new(&keys.enc_key, &id, prefix)?, spool.clone());
         let mut done = false;
         for f in &frames[1..] {
             if let Frame::ClipChunk { last, data, .. } = f {
-                done = feed(&mut inc, data, *last, max)?;
+                done = inc.feed(data, *last, max)?;
             }
         }
         assert!(done);
-        assemble(inc)
+        let (_, _, out) = inc.into_clip();
+        let _ = std::fs::remove_dir_all(&spool);
+        Ok(out)
     }
 
-    #[test]
-    fn text_roundtrip_multichunk() {
-        let big = "你好，SyncClipboard-RE!\n".repeat(10_000); // > 200 KiB, multiple 64 KiB chunks
-        let clip = Clip { reps: vec![("text/plain;charset=utf-8".into(), Arc::new(big.as_bytes().to_vec()))] };
-        let out = roundtrip(&clip, 1024 * 1024).unwrap();
-        assert!(out.reps.iter().any(|(m, d)| m == "text/plain;charset=utf-8" && d.as_slice() == big.as_bytes()));
-        // All standard text MIME aliases should be populated for Wayland apps.
-        assert_eq!(out.reps.len(), TEXT_MIMES.len());
+    #[tokio::test]
+    async fn multichunk_disk_spilled_roundtrip() {
+        let big = "你好，SyncClipboard-RE!\n".repeat(10_000); // > 200 KiB -> spills to disk!
+        let clip = Clip {
+            reps: vec![
+                Rep {
+                    mime: "text/plain;charset=utf-8".into(),
+                    len: big.len() as u64,
+                    file_name: None,
+                    payload: Payload::Mem(Arc::new(big.as_bytes().to_vec())),
+                },
+                Rep {
+                    mime: "text/html".into(),
+                    len: 12,
+                    file_name: None,
+                    payload: Payload::Mem(Arc::new(b"<b>hello</b>".to_vec())),
+                },
+            ],
+        };
+        let keys = test_keys();
+        let id = [9u8; 16];
+        let mut frames = Vec::new();
+        let mut collector = sink::unfold(&mut frames, |v, msg: Message| {
+            std::future::ready((|| {
+                if let Message::Binary(b) = msg {
+                    v.push(Frame::decode(&b)?);
+                }
+                Ok::<_, anyhow::Error>(v)
+            })())
+        });
+        send_clip_streaming(&mut collector, &keys, [1u8; 16], id, 99, &clip).await.unwrap();
+        let spool = std::env::temp_dir().join(format!("sy-rt2-{}", hex::encode(sy_proto::random_bytes::<6>().unwrap())));
+        let (from, prefix) = match &frames[0] {
+            Frame::ClipStart { from, prefix, .. } => (*from, *prefix),
+            _ => panic!("expected ClipStart"),
+        };
+        let mut inc = Incoming::new(from, StreamDecryptor::new(&keys.enc_key, &id, prefix).unwrap(), spool.clone());
+        for f in &frames[1..] {
+            if let Frame::ClipChunk { last, data, .. } = f {
+                inc.feed(data, *last, 1024 * 1024).unwrap();
+            }
+        }
+        let (_, _, out) = inc.into_clip();
+        assert_eq!(out.reps.len(), 2);
+        // Large rep spilled to disk; small rep stayed in memory.
+        assert!(matches!(out.reps[0].payload, Payload::File(_)));
+        assert!(matches!(out.reps[1].payload, Payload::Mem(_)));
+        let mut got = Vec::new();
+        out.reps[0].payload.open_reader().unwrap().read_to_end(&mut got).unwrap();
+        assert_eq!(got, big.as_bytes());
+        let _ = std::fs::remove_dir_all(&spool);
     }
 
-    #[test]
-    fn rejects_over_limit() {
-        let clip = Clip { reps: vec![("text/plain".into(), Arc::new(vec![b'a'; 1024]))] };
-        assert!(roundtrip(&clip, 512).is_err());
+    #[tokio::test]
+    async fn rejects_over_limit() {
+        let clip = Clip {
+            reps: vec![Rep {
+                mime: "text/plain;charset=utf-8".into(),
+                len: 1024,
+                file_name: None,
+                payload: Payload::Mem(Arc::new(vec![b'a'; 1024])),
+            }],
+        };
+        assert!(roundtrip(&clip, 512).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn large_20mib_file_streaming_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("sy-20m-{}", hex::encode(sy_proto::random_bytes::<6>().unwrap())));
+        let spool = dir.join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        let src_path = dir.join("big.bin");
+        let size: u64 = 20 * 1024 * 1024;
+        {
+            let mut f = File::create(&src_path).unwrap();
+            let block = vec![0xABu8; 64 * 1024];
+            for _ in 0..(size / (64 * 1024)) {
+                f.write_all(&block).unwrap();
+            }
+        }
+        let clip = Clip {
+            reps: vec![Rep {
+                mime: "application/octet-stream".into(),
+                len: size,
+                file_name: Some("big.bin".into()),
+                payload: Payload::File(src_path.clone()),
+            }],
+        };
+        let keys = test_keys();
+        let id = [0xEEu8; 16];
+        let mut inc: Option<Incoming> = None;
+        let mut done = false;
+        let spool_ref = &spool;
+        let inc_ref = &mut inc;
+        let done_ref = &mut done;
+        let mut sink = sink::unfold((inc_ref, done_ref), |(inc_slot, done_flag), msg: Message| {
+            std::future::ready((|| {
+                if let Message::Binary(b) = msg {
+                    match Frame::decode(&b)? {
+                        Frame::ClipStart { id, from, prefix } => {
+                            *inc_slot = Some(Incoming::new(from, StreamDecryptor::new(&keys.enc_key, &id, prefix)?, spool_ref.clone()));
+                        }
+                        Frame::ClipChunk { last, data, .. } => {
+                            *done_flag = inc_slot.as_mut().unwrap().feed(&data, last, size)?;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok::<_, anyhow::Error>((inc_slot, done_flag))
+            })())
+        });
+        send_clip_streaming(&mut sink, &keys, [2u8; 16], id, 777, &clip).await.unwrap();
+        assert!(done);
+        let (_, from, mut out) = inc.unwrap().into_clip();
+        assert_eq!(out.reps.len(), 1);
+        assert_eq!(out.reps[0].len, size);
+        assert_eq!(out.reps[0].file_name.as_deref(), Some("big.bin"));
+        assert!(matches!(out.reps[0].payload, Payload::File(_)));
+
+        // Persist into History and verify file lands in files/ with exact size & sha256.
+        let mut hist = History::open(&dir.join("h.db"), &dir.join("blobs"), &dir.join("files")).unwrap();
+        let orig_sha = clip.content_sha256().unwrap();
+        let item = hist.record(id, 777, Direction::Down, from, &mut out).unwrap();
+        assert_eq!(item.kind, "file");
+        assert_eq!(item.sha256, hex::encode(orig_sha));
+        assert!(item.local_path.as_ref().unwrap().exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

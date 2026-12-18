@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const DEFAULT_MAX_ITEM: u64 = 20 * 1024 * 1024;
+pub const DEFAULT_HISTORY_MAX_ITEMS: u64 = 500;
+pub const DEFAULT_HISTORY_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+pub const DEFAULT_HISTORY_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Config {
@@ -22,10 +25,28 @@ pub struct Config {
     /// Also sync PRIMARY selection (select-to-copy). Off by default.
     #[serde(default)]
     pub sync_primary: bool,
+    /// Max number of items kept in local history (0 = unlimited).
+    #[serde(default = "default_history_max_items")]
+    pub history_max_items: u64,
+    /// Max age of local history items in seconds (0 = unlimited).
+    #[serde(default = "default_history_max_age_secs")]
+    pub history_max_age_secs: u64,
+    /// Max total payload bytes kept in local history (0 = unlimited).
+    #[serde(default = "default_history_max_bytes")]
+    pub history_max_bytes: u64,
 }
 
 fn default_max_item() -> u64 {
     DEFAULT_MAX_ITEM
+}
+fn default_history_max_items() -> u64 {
+    DEFAULT_HISTORY_MAX_ITEMS
+}
+fn default_history_max_age_secs() -> u64 {
+    DEFAULT_HISTORY_MAX_AGE_SECS
+}
+fn default_history_max_bytes() -> u64 {
+    DEFAULT_HISTORY_MAX_BYTES
 }
 
 fn xdg(var: &str, fallback: &str) -> PathBuf {
@@ -41,6 +62,22 @@ pub fn config_dir() -> PathBuf {
 
 pub fn data_dir() -> PathBuf {
     xdg("XDG_DATA_HOME", ".local/share").join("sy")
+}
+
+pub fn blobs_dir() -> PathBuf {
+    data_dir().join("blobs")
+}
+
+pub fn files_dir() -> PathBuf {
+    data_dir().join("files")
+}
+
+pub fn spool_dir() -> PathBuf {
+    data_dir().join("spool")
+}
+
+pub fn history_db_path() -> PathBuf {
+    data_dir().join("history.db")
 }
 
 impl Config {

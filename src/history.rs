@@ -1,0 +1,466 @@
+//! Local SQLite history + blob/file persistence and retention pruning.
+//!
+//! Layout under `~/.local/share/sy/`:
+//!   history.db                 SQLite (WAL mode)
+//!   blobs/<id>_<idx>.<ext>     Non-file binary/large representations (images, large text)
+//!   files/<id8>/<name>         Copied files (re-exposed via text/uri-list)
+
+use crate::clip::{Clip, INLINE_THRESHOLD, Payload, Rep, sanitize_file_name};
+use crate::config;
+use anyhow::{Context, Result};
+use rusqlite::{Connection, params};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Up,
+    Down,
+}
+
+impl Direction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Direction::Up => "up",
+            Direction::Down => "down",
+        }
+    }
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "up" => Direction::Up,
+            _ => Direction::Down,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct HistoryItem {
+    pub id: String,
+    pub created_ms: u64,
+    pub direction: Direction,
+    pub from_device: String,
+    pub kind: String,
+    pub primary_mime: String,
+    pub preview: String,
+    pub total_bytes: u64,
+    pub sha256: String,
+    pub local_path: Option<PathBuf>,
+}
+
+pub struct History {
+    conn: Connection,
+    blobs_dir: PathBuf,
+    files_dir: PathBuf,
+}
+
+impl History {
+    pub fn open_default() -> Result<Self> {
+        Self::open(&config::history_db_path(), &config::blobs_dir(), &config::files_dir())
+    }
+
+    pub fn open(db_path: &Path, blobs_dir: &Path, files_dir: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir_all(blobs_dir)?;
+        std::fs::create_dir_all(files_dir)?;
+        let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS items (
+                id           TEXT PRIMARY KEY,
+                created_ms   INTEGER NOT NULL,
+                direction    TEXT NOT NULL,
+                from_device  TEXT NOT NULL,
+                kind         TEXT NOT NULL,
+                primary_mime TEXT NOT NULL,
+                preview      TEXT NOT NULL,
+                total_bytes  INTEGER NOT NULL,
+                sha256       TEXT NOT NULL,
+                local_path   TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_items_created ON items(created_ms DESC);
+            CREATE TABLE IF NOT EXISTS item_reps (
+                item_id     TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                idx         INTEGER NOT NULL,
+                mime        TEXT NOT NULL,
+                len         INTEGER NOT NULL,
+                file_name   TEXT,
+                blob_path   TEXT,
+                inline_data BLOB,
+                PRIMARY KEY (item_id, idx)
+            );",
+        )?;
+        Ok(Self { conn, blobs_dir: blobs_dir.to_path_buf(), files_dir: files_dir.to_path_buf() })
+    }
+
+    /// Persist a clip into history. Moves/copies any disk-backed or image/file
+    /// representations into permanent `blobs/` or `files/` storage, updating
+    /// `clip.reps[i].payload` so callers can keep serving from the permanent path.
+    pub fn record(
+        &mut self,
+        id: [u8; 16],
+        created_ms: u64,
+        dir: Direction,
+        from_device: [u8; 16],
+        clip: &mut Clip,
+    ) -> Result<HistoryItem> {
+        let id_hex = hex::encode(id);
+        let dev_hex = hex::encode(from_device);
+        let sha_hex = hex::encode(clip.content_sha256()?);
+        let total_bytes = clip.total_bytes();
+        let (kind, primary_mime, preview) = summarize(clip)?;
+
+        let mut primary_local_path: Option<PathBuf> = None;
+        let mut stored_paths: Vec<Option<PathBuf>> = Vec::with_capacity(clip.reps.len());
+        let mut used_names: Vec<String> = Vec::new();
+
+        for (idx, rep) in clip.reps.iter_mut().enumerate() {
+            let must_persist_file = rep.file_name.is_some()
+                || rep.mime.starts_with("image/")
+                || rep.len > INLINE_THRESHOLD
+                || matches!(rep.payload, Payload::File(_));
+
+            if must_persist_file {
+                let dest = if let Some(raw_name) = &rep.file_name {
+                    let sub = self.files_dir.join(&id_hex[..8]);
+                    std::fs::create_dir_all(&sub)?;
+                    let mut name = sanitize_file_name(raw_name);
+                    if used_names.contains(&name) {
+                        name = format!("{idx}_{name}");
+                    }
+                    used_names.push(name.clone());
+                    sub.join(name)
+                } else {
+                    let ext = mime_ext(&rep.mime);
+                    self.blobs_dir.join(format!("{id_hex}_{idx}.{ext}"))
+                };
+                persist_payload(&rep.payload, &dest)?;
+                rep.payload = Payload::File(dest.clone());
+                if primary_local_path.is_none()
+                    && (rep.file_name.is_some() || rep.mime.starts_with("image/") || rep.len > INLINE_THRESHOLD)
+                {
+                    primary_local_path = Some(dest.clone());
+                }
+                stored_paths.push(Some(dest));
+            } else {
+                stored_paths.push(None);
+            }
+        }
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO items
+                (id, created_ms, direction, from_device, kind, primary_mime, preview, total_bytes, sha256, local_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                &id_hex,
+                created_ms as i64,
+                dir.as_str(),
+                &dev_hex,
+                &kind,
+                &primary_mime,
+                &preview,
+                total_bytes as i64,
+                &sha_hex,
+                primary_local_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            ],
+        )?;
+        for (idx, rep) in clip.reps.iter().enumerate() {
+            let blob_path = stored_paths[idx].as_ref().map(|p| p.to_string_lossy().into_owned());
+            let inline: Option<&[u8]> = match (&stored_paths[idx], &rep.payload) {
+                (None, Payload::Mem(v)) => Some(v.as_slice()),
+                _ => None,
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO item_reps (item_id, idx, mime, len, file_name, blob_path, inline_data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![&id_hex, idx as i64, &rep.mime, rep.len as i64, &rep.file_name, &blob_path, inline],
+            )?;
+        }
+        tx.commit()?;
+
+        Ok(HistoryItem {
+            id: id_hex,
+            created_ms,
+            direction: dir,
+            from_device: dev_hex,
+            kind,
+            primary_mime,
+            preview,
+            total_bytes,
+            sha256: sha_hex,
+            local_path: primary_local_path,
+        })
+    }
+
+    pub fn list(&self, limit: usize) -> Result<Vec<HistoryItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_ms, direction, from_device, kind, primary_mime, preview, total_bytes, sha256, local_path
+             FROM items ORDER BY created_ms DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            let lp: Option<String> = r.get(9)?;
+            Ok(HistoryItem {
+                id: r.get(0)?,
+                created_ms: r.get::<_, i64>(1)? as u64,
+                direction: Direction::from_str(&r.get::<_, String>(2)?),
+                from_device: r.get(3)?,
+                kind: r.get(4)?,
+                primary_mime: r.get(5)?,
+                preview: r.get(6)?,
+                total_bytes: r.get::<_, i64>(7)? as u64,
+                sha256: r.get(8)?,
+                local_path: lp.map(PathBuf::from),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Reconstruct a Clip from history (for re-copying from TUI).
+    #[allow(dead_code)]
+    pub fn load_clip(&self, id: &str) -> Result<Option<Clip>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT mime, len, file_name, blob_path, inline_data
+             FROM item_reps WHERE item_id = ?1 ORDER BY idx ASC",
+        )?;
+        let rows = stmt.query_map([id], |r| {
+            let mime: String = r.get(0)?;
+            let len: i64 = r.get(1)?;
+            let file_name: Option<String> = r.get(2)?;
+            let blob_path: Option<String> = r.get(3)?;
+            let inline_data: Option<Vec<u8>> = r.get(4)?;
+            Ok((mime, len as u64, file_name, blob_path, inline_data))
+        })?;
+        let mut reps = Vec::new();
+        for row in rows {
+            let (mime, len, file_name, blob_path, inline_data) = row?;
+            let payload = if let Some(p) = blob_path {
+                Payload::File(PathBuf::from(p))
+            } else {
+                Payload::Mem(Arc::new(inline_data.unwrap_or_default()))
+            };
+            reps.push(Rep { mime, len, file_name, payload });
+        }
+        if reps.is_empty() { Ok(None) } else { Ok(Some(Clip { reps })) }
+    }
+
+    /// Prune expired/excess items according to retention policy and unlink
+    /// their blob/file paths. Never removes `keep_id` if provided.
+    pub fn prune(&mut self, max_items: u64, max_age_secs: u64, max_bytes: u64, keep_id: Option<&str>) -> Result<usize> {
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let mut to_delete: Vec<String> = Vec::new();
+
+        // 1. Age limit
+        if max_age_secs > 0 {
+            let cutoff = now_ms.saturating_sub(max_age_secs.saturating_mul(1000)) as i64;
+            let mut stmt = self.conn.prepare("SELECT id FROM items WHERE created_ms < ?1")?;
+            for id in stmt.query_map([cutoff], |r| r.get::<_, String>(0))? {
+                let id = id?;
+                if keep_id != Some(id.as_str()) {
+                    to_delete.push(id);
+                }
+            }
+        }
+
+        // 2. Count & total bytes limits over remaining items (newest first)
+        {
+            let mut stmt = self.conn.prepare("SELECT id, total_bytes FROM items ORDER BY created_ms DESC")?;
+            let rows: Vec<(String, u64)> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut kept_count = 0u64;
+            let mut kept_bytes = 0u64;
+            for (id, bytes) in rows {
+                if to_delete.contains(&id) {
+                    continue;
+                }
+                if keep_id == Some(id.as_str()) {
+                    kept_count += 1;
+                    kept_bytes = kept_bytes.saturating_add(bytes);
+                    continue;
+                }
+                let over_count = max_items > 0 && kept_count >= max_items;
+                let over_bytes = max_bytes > 0 && kept_count > 0 && kept_bytes.saturating_add(bytes) > max_bytes;
+                if over_count || over_bytes {
+                    to_delete.push(id);
+                } else {
+                    kept_count += 1;
+                    kept_bytes = kept_bytes.saturating_add(bytes);
+                }
+            }
+        }
+
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+
+        let mut paths_to_unlink: Vec<PathBuf> = Vec::new();
+        let tx = self.conn.transaction()?;
+        for id in &to_delete {
+            let mut stmt = tx.prepare("SELECT blob_path FROM item_reps WHERE item_id = ?1 AND blob_path IS NOT NULL")?;
+            for p in stmt.query_map([id], |r| r.get::<_, String>(0))? {
+                paths_to_unlink.push(PathBuf::from(p?));
+            }
+            drop(stmt);
+            tx.execute("DELETE FROM items WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+
+        for p in paths_to_unlink {
+            let _ = std::fs::remove_file(&p);
+            if let Some(parent) = p.parent() {
+                if parent.starts_with(&self.files_dir) && parent != self.files_dir {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+        }
+        Ok(to_delete.len())
+    }
+}
+
+fn persist_payload(payload: &Payload, dest: &Path) -> Result<()> {
+    match payload {
+        Payload::Mem(v) => {
+            std::fs::write(dest, v.as_slice())?;
+        }
+        Payload::File(src) => {
+            if src == dest {
+                return Ok(());
+            }
+            // Only move if it's in our spool dir; never move user's original files!
+            let in_spool = src.starts_with(config::spool_dir()) || src.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".tmp"));
+            if in_spool && std::fs::rename(src, dest).is_ok() {
+                return Ok(());
+            }
+            std::fs::copy(src, dest)?;
+            if in_spool {
+                let _ = std::fs::remove_file(src);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mime_ext(mime: &str) -> &'static str {
+    match mime.split(';').next().unwrap_or("").trim() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "image/bmp" => "bmp",
+        "text/html" => "html",
+        "text/plain" => "txt",
+        "application/pdf" => "pdf",
+        _ => "bin",
+    }
+}
+
+fn summarize(clip: &Clip) -> Result<(String, String, String)> {
+    if clip.is_files() {
+        let names: Vec<&str> = clip.reps.iter().filter_map(|r| r.file_name.as_deref()).collect();
+        let preview = if names.len() == 1 {
+            names[0].to_string()
+        } else {
+            format!("{} (+{} files)", names[0], names.len() - 1)
+        };
+        return Ok(("file".into(), "text/uri-list".into(), preview));
+    }
+    if let Some(img) = clip.reps.iter().find(|r| r.mime.starts_with("image/")) {
+        return Ok(("image".into(), img.mime.clone(), format!("[{} {} B]", img.mime, img.len)));
+    }
+    if let Some(txt) = clip.reps.iter().find(|r| r.mime.starts_with("text/plain")) {
+        let raw = txt.payload.read_prefix(256)?;
+        let s = String::from_utf8_lossy(&raw);
+        let one_line: String = s.replace(['\r', '\n'], " ").chars().take(120).collect();
+        return Ok(("text".into(), txt.mime.clone(), one_line));
+    }
+    let first = &clip.reps[0];
+    Ok(("other".into(), first.mime.clone(), format!("[{} {} B]", first.mime, first.len)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_history() -> (PathBuf, History) {
+        let dir = std::env::temp_dir().join(format!("sy-hist-test-{}", hex::encode(sy_proto::random_bytes::<8>().unwrap())));
+        let h = History::open(&dir.join("history.db"), &dir.join("blobs"), &dir.join("files")).unwrap();
+        (dir, h)
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+    }
+
+    #[test]
+    fn record_load_and_prune() {
+        let (dir, mut h) = tmp_history();
+        let now = now_ms();
+
+        // 1. Text item (inline)
+        let mut c1 = Clip {
+            reps: vec![Rep {
+                mime: "text/plain;charset=utf-8".into(),
+                len: 5,
+                file_name: None,
+                payload: Payload::Mem(Arc::new(b"hello".to_vec())),
+            }],
+        };
+        let it1 = h.record([1; 16], now - 10_000, Direction::Up, [9; 16], &mut c1).unwrap();
+        assert_eq!(it1.kind, "text");
+        assert!(it1.local_path.is_none());
+
+        // 2. Image item (persisted to blobs/)
+        let mut c2 = Clip {
+            reps: vec![Rep {
+                mime: "image/png".into(),
+                len: 16,
+                file_name: None,
+                payload: Payload::Mem(Arc::new(vec![0x89, b'P', b'N', b'G', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])),
+            }],
+        };
+        let it2 = h.record([2; 16], now - 5_000, Direction::Down, [8; 16], &mut c2).unwrap();
+        assert_eq!(it2.kind, "image");
+        let img_path = it2.local_path.clone().unwrap();
+        assert!(img_path.exists());
+
+        // 3. File item (persisted to files/)
+        let mut c3 = Clip {
+            reps: vec![Rep {
+                mime: "application/octet-stream".into(),
+                len: 10,
+                file_name: Some("doc.txt".into()),
+                payload: Payload::Mem(Arc::new(b"0123456789".to_vec())),
+            }],
+        };
+        let it3 = h.record([3; 16], now, Direction::Down, [8; 16], &mut c3).unwrap();
+        assert_eq!(it3.kind, "file");
+        let file_path = it3.local_path.clone().unwrap();
+        assert!(file_path.exists());
+        assert!(file_path.ends_with("doc.txt"));
+
+        assert_eq!(h.list(10).unwrap().len(), 3);
+        let loaded = h.load_clip(&it3.id).unwrap().unwrap();
+        assert_eq!(loaded.reps[0].file_name.as_deref(), Some("doc.txt"));
+
+        // Prune to max 1 item -> should delete it1 and it2 (and unlink img_path), keep it3
+        let removed = h.prune(1, 0, 0, None).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!img_path.exists());
+        assert!(file_path.exists());
+        assert_eq!(h.list(10).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
