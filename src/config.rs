@@ -1,0 +1,89 @@
+//! Client configuration and key storage.
+//!
+//! ~/.config/sy/config.toml   (server, pinned cert fingerprint, device id, limits)
+//! ~/.local/share/sy/keys     (64 bytes: auth_key || enc_key, mode 0600)
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const DEFAULT_MAX_ITEM: u64 = 20 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Config {
+    /// "ip:port"
+    pub server: String,
+    /// Hex SHA-256 of the server certificate (TOFU pin from `sy join`).
+    pub cert_sha256: String,
+    pub device_id: String,
+    /// Max size of the largest representation of one clipboard item.
+    #[serde(default = "default_max_item")]
+    pub max_item_bytes: u64,
+    /// Also sync PRIMARY selection (select-to-copy). Off by default.
+    #[serde(default)]
+    pub sync_primary: bool,
+}
+
+fn default_max_item() -> u64 {
+    DEFAULT_MAX_ITEM
+}
+
+fn xdg(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(fallback))
+}
+
+pub fn config_dir() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config").join("sy")
+}
+
+pub fn data_dir() -> PathBuf {
+    xdg("XDG_DATA_HOME", ".local/share").join("sy")
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let p = config_dir().join("config.toml");
+        let s = std::fs::read_to_string(&p).with_context(|| format!("{} (run `sy join` first)", p.display()))?;
+        Ok(toml::from_str(&s)?)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        std::fs::create_dir_all(config_dir())?;
+        std::fs::write(config_dir().join("config.toml"), toml::to_string(self)?)?;
+        Ok(())
+    }
+
+    pub fn device_id(&self) -> Result<[u8; 16]> {
+        hex::decode(&self.device_id)?.try_into().map_err(|_| anyhow!("bad device_id"))
+    }
+
+    pub fn cert_pin(&self) -> Result<[u8; 32]> {
+        hex::decode(&self.cert_sha256)?.try_into().map_err(|_| anyhow!("bad cert_sha256"))
+    }
+}
+
+pub fn load_keys() -> Result<sy_proto::Keys> {
+    let p = data_dir().join("keys");
+    let b: [u8; 64] = std::fs::read(&p)
+        .with_context(|| format!("{} (run `sy join` first)", p.display()))?
+        .try_into()
+        .map_err(|_| anyhow!("corrupt key file"))?;
+    Ok(sy_proto::Keys::from_bytes(&b))
+}
+
+pub fn save_keys(k: &sy_proto::Keys) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(data_dir())?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(data_dir().join("keys"))?;
+    f.write_all(&k.to_bytes())?;
+    Ok(())
+}
