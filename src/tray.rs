@@ -147,7 +147,7 @@ impl ksni::Tray for SyTray {
 }
 
 /// Spawn the D-Bus StatusNotifierItem tray and its animation loop on the current tokio runtime.
-/// If D-Bus / StatusNotifierWatcher is unavailable, returns a no-op handle so daemon still runs.
+/// ksni watches for a late desktop tray. Other startup failures leave sync running.
 pub async fn spawn(quit_notify: Arc<tokio::sync::Notify>) -> TrayHandle {
     let (tx, mut rx) = mpsc::unbounded_channel::<TrayMsg>();
     let paused = Arc::new(AtomicBool::new(false));
@@ -160,7 +160,7 @@ pub async fn spawn(quit_notify: Arc<tokio::sync::Notify>) -> TrayHandle {
         tx: tx.clone(),
     };
 
-    let handle = match tray.spawn().await {
+    let handle = match tray.assume_sni_available(true).spawn().await {
         Ok(h) => Some(h),
         Err(e) => {
             warn!("tray unavailable (D-Bus/SNI): {e:#}");
