@@ -76,6 +76,7 @@ impl History {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "cache_size", -512)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS items (
                 id           TEXT PRIMARY KEY,
@@ -105,10 +106,33 @@ impl History {
     }
 
     pub fn reuse(&self, digest: &str, size: u64, mime: &str, file: bool, time: u64) -> Result<Option<(HistoryItem, Clip)>> {
-        for mut item in self.list(i64::MAX as usize)? {
-            if item.total_bytes != size || (item.primary_mime != mime && !(file && item.kind == "file") && item.sha256 != digest) {
-                continue;
-            }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_ms, direction, from_device, kind, primary_mime, preview, total_bytes, sha256, local_path
+             FROM items
+             WHERE total_bytes = ?1 AND (primary_mime = ?2 OR (?3 AND kind = 'file') OR sha256 = ?4)
+             ORDER BY created_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![size as i64, mime, file, digest], |r| {
+            let lp: Option<String> = r.get(9)?;
+            Ok(HistoryItem {
+                id: r.get(0)?,
+                created_ms: r.get::<_, i64>(1)? as u64,
+                direction: Direction::from_str(&r.get::<_, String>(2)?),
+                from_device: r.get(3)?,
+                kind: r.get(4)?,
+                primary_mime: r.get(5)?,
+                preview: r.get(6)?,
+                total_bytes: r.get::<_, i64>(7)? as u64,
+                sha256: r.get(8)?,
+                local_path: lp.map(PathBuf::from),
+            })
+        })?;
+        let mut candidates = Vec::new();
+        for r in rows {
+            candidates.push(r?);
+        }
+        drop(stmt);
+        for mut item in candidates {
             let Some(clip) = self.load_clip(&item.id)? else { continue };
             if clip.reps[0].file_name.is_some() != file ||
                 clip.transfer_digest().ok().as_deref() != Some(digest) { continue; }

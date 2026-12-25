@@ -296,6 +296,11 @@ impl App {
                     .and_then(|r| Ok(r.decode()?))
                 {
                     Ok(dyn_img) => {
+                        let dyn_img = if dyn_img.width() > 1024 || dyn_img.height() > 1024 {
+                            dyn_img.thumbnail(1024, 1024)
+                        } else {
+                            dyn_img
+                        };
                         let proto = self.picker.new_resize_protocol(dyn_img);
                         self.preview = PreviewCache::Image(proto);
                     }
@@ -540,20 +545,47 @@ pub fn run() -> Result<()> {
 
 fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, picker: Picker) -> Result<()> {
     let mut app = App::new(picker)?;
+    let mut dirty = true;
     loop {
-        app.poll_pair_result();
-        if let Some(view) = app.topology.as_mut() {
-            view.tick = view.tick.wrapping_add(1);
-            if now_ms().saturating_sub(view.last_poll_ms) >= 300 { view.poll(); }
+        let pair_pending = app.pair.as_ref().is_some_and(|m| m.pending.is_some());
+        if pair_pending {
+            app.poll_pair_result();
+            dirty = true;
         }
-        terminal.draw(|f| draw(f, &mut app))?;
-        let poll_ms = if app.topology.is_some() { 100 }
-            else if app.pair.as_ref().is_some_and(|m| m.pending.is_some()) { 80 }
-            else { 250 };
-        if !event::poll(Duration::from_millis(poll_ms))? {
-            continue;
+        if let Some(view) = app.topology.as_mut() {
+            let active_anim = view.probe_start_ms.is_some() || view.upload.phase == "active";
+            let poll_interval = if active_anim { 300 } else { 1500 };
+            if active_anim {
+                view.tick = view.tick.wrapping_add(1);
+                dirty = true;
+            }
+            if now_ms().saturating_sub(view.last_poll_ms) >= poll_interval {
+                view.poll();
+                dirty = true;
+            }
+        }
+        if dirty {
+            terminal.draw(|f| draw(f, &mut app))?;
+            dirty = false;
+        }
+        let poll_ms: Option<u64> = if let Some(view) = app.topology.as_ref() {
+            let active_anim = view.probe_start_ms.is_some() || view.upload.phase == "active";
+            Some(if active_anim { 100 } else { 1500 })
+        } else if app.pair.as_ref().is_some_and(|m| m.pending.is_some()) {
+            Some(80)
+        } else {
+            None
+        };
+        if let Some(ms) = poll_ms {
+            if !event::poll(Duration::from_millis(ms))? {
+                continue;
+            }
         }
         let ev = event::read()?;
+        dirty = true;
+        if let Event::Resize(_, _) = ev {
+            continue;
+        }
         if let Event::Paste(text) = ev {
             if let Some(view) = app.topology.as_mut() {
                 if let Some(input) = view.upload_input.as_mut() {

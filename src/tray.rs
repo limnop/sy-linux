@@ -80,6 +80,7 @@ struct SyTray {
     state: VisualState,
     paused: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
+    quit_notify: Arc<tokio::sync::Notify>,
     tx: mpsc::UnboundedSender<TrayMsg>,
 }
 
@@ -138,6 +139,7 @@ impl ksni::Tray for SyTray {
                 label: "退出".into(),
                 activate: Box::new(|this: &mut Self| {
                     this.quit.store(true, Ordering::Relaxed);
+                    this.quit_notify.notify_waiters();
                 }),
                 ..Default::default()
             }
@@ -157,6 +159,7 @@ pub async fn spawn(quit_notify: Arc<tokio::sync::Notify>) -> TrayHandle {
         state: VisualState::Disconnected,
         paused: paused.clone(),
         quit: quit.clone(),
+        quit_notify: quit_notify.clone(),
         tx: tx.clone(),
     };
 
@@ -177,6 +180,7 @@ pub async fn spawn(quit_notify: Arc<tokio::sync::Notify>) -> TrayHandle {
         let mut up_hold_until: Option<Instant> = None;
         let mut down_hold_until: Option<Instant> = None;
         let mut frame_idx: usize = 0;
+        let mut last_visual: Option<VisualState> = None;
 
         loop {
             if quit_bg.load(Ordering::Relaxed) {
@@ -210,13 +214,17 @@ pub async fn spawn(quit_notify: Arc<tokio::sync::Notify>) -> TrayHandle {
                 }
             };
 
-            if let Some(h) = &handle {
-                let _ = h.update(move |t| t.state = visual).await;
+            if last_visual != Some(visual) {
+                last_visual = Some(visual);
+                if let Some(h) = &handle {
+                    let _ = h.update(move |t| t.state = visual).await;
+                }
             }
 
             let is_animating = matches!(visual, VisualState::Uploading(_) | VisualState::Downloading(_));
             if is_animating {
                 tokio::select! {
+                    _ = quit_notify.notified() => {}
                     msg = rx.recv() => {
                         match msg {
                             Some(m) => apply_msg(m, &mut base, &mut up_active, &mut down_active, &mut up_hold_until, &mut down_hold_until),
@@ -228,8 +236,9 @@ pub async fn spawn(quit_notify: Arc<tokio::sync::Notify>) -> TrayHandle {
                     }
                 }
             } else {
-                // Idle: sleep until next message (or periodic quit check).
+                // Truly idle: zero wakeups and zero D-Bus traffic until an event or quit arrives.
                 tokio::select! {
+                    _ = quit_notify.notified() => {}
                     msg = rx.recv() => {
                         match msg {
                             Some(m) => {
@@ -239,7 +248,6 @@ pub async fn spawn(quit_notify: Arc<tokio::sync::Notify>) -> TrayHandle {
                             None => break,
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 }
             }
         }
