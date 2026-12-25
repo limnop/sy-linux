@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sy_proto::{CHUNK_SIZE, ClipMeta, Frame, Keys, Representation, StreamEncryptor};
 use tokio::sync::mpsc;
+use crate::daemon::CtrlMsg;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct UploadState {
@@ -47,6 +48,7 @@ fn set_err(state: &SharedUpload, msg: String) {
 /// aborts early if `cancel` is set (e.g. server reported the target offline).
 pub async fn stream_direct_upload(
     payload: mpsc::Sender<Frame>,
+    ctrl: mpsc::UnboundedSender<CtrlMsg>,
     keys: Keys,
     dev: [u8; 16],
     target: [u8; 16],
@@ -55,9 +57,14 @@ pub async fn stream_direct_upload(
     state: SharedUpload,
     cancel: Arc<AtomicBool>,
 ) {
-    if let Err(e) = run(&payload, &keys, dev, target, &paths, &source, &state, &cancel).await {
-        set_err(&state, format!("{e:#}"));
-        let _ = payload.try_send(Frame::ClipAbort { id: current_id(&state) });
+    match run(&payload, &keys, dev, target, &paths, &source, &state, &cancel).await {
+        Ok((id, created_ms)) => {
+            let _ = ctrl.send(CtrlMsg::UploadDone { id, created_ms, target, paths });
+        }
+        Err(e) => {
+            set_err(&state, format!("{e:#}"));
+            let _ = payload.try_send(Frame::ClipAbort { id: current_id(&state) });
+        }
     }
 }
 
@@ -74,7 +81,7 @@ async fn run(
     source: &str,
     state: &SharedUpload,
     cancel: &Arc<AtomicBool>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<([u8; 16], u64)> {
     // Gather file metadata.
     let mut reps = Vec::new();
     let mut total = 0u64;
@@ -157,5 +164,5 @@ async fn run(
     let mut s = state.lock().unwrap();
     s.phase = "done".into();
     s.sent = s.total;
-    Ok(())
+    Ok((id, created_ms))
 }

@@ -34,9 +34,10 @@ fn now_ms() -> u64 {
 }
 
 /// Control messages from IPC to the session loop.
-enum CtrlMsg {
+pub(crate) enum CtrlMsg {
     Frame(Frame),
     Upload { target: [u8; 16], paths: Vec<PathBuf> },
+    UploadDone { id: [u8; 16], created_ms: u64, target: [u8; 16], paths: Vec<PathBuf> },
 }
 
 pub async fn run() -> Result<()> {
@@ -516,14 +517,13 @@ async fn session(
                                 let (created_ms, from, source, mut clip) = inc.into_clip();
                                 let total = clip.total_bytes();
                                 if direct {
-                                    match history.persist_direct(&clip) {
-                                        Ok(paths) => {
-                                            let names: Vec<String> = paths.iter()
-                                                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                                                .collect();
-                                            info!("↓ 定向接收 {} 个文件 ({total} B): {}", paths.len(), names.join(", "));
+                                    match history.record_direct(id, created_ms, Direction::Down, from, &source, &source, &mut clip) {
+                                        Ok(item) => {
+                                            *active_id = Some(item.id);
+                                            let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
+                                            info!("↓ 定向接收 ({total} B): {}", item.preview);
                                             let _ = std::process::Command::new("notify-send")
-                                                .arg("SyClip 收到文件").arg(names.join(", ")).spawn();
+                                                .arg("SyClip 收到文件").arg(&item.preview).spawn();
                                         }
                                         Err(e) => warn!("定向接收保存失败: {e:#}"),
                                     }
@@ -575,13 +575,39 @@ async fn session(
                     }
                     Some(CtrlMsg::Upload { target, paths }) => {
                         let ptx = payload_tx.clone();
+                        let ctx = ctrl_tx.clone();
                         let keys2 = keys.clone();
                         let st = upload_state.clone();
                         let cx = cancel.clone();
                         let src = cfg.device_name.clone();
                         tokio::spawn(async move {
-                            upload::stream_direct_upload(ptx, keys2, dev, target, paths, src, st, cx).await;
+                            upload::stream_direct_upload(ptx, ctx, keys2, dev, target, paths, src, st, cx).await;
                         });
+                    }
+                    Some(CtrlMsg::UploadDone { id, created_ms, target, paths }) => {
+                        let peer = probe_state.devices.iter()
+                            .find(|d| d.device_id == hex::encode(target))
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| hex::encode(target)[..8].to_string());
+                        let mut reps = Vec::new();
+                        for p in &paths {
+                            if let Ok(m) = std::fs::metadata(p) {
+                                reps.push(crate::clip::Rep {
+                                    mime: "application/octet-stream".into(),
+                                    len: m.len(),
+                                    file_name: p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                                    payload: crate::clip::Payload::File(p.clone()),
+                                });
+                            }
+                        }
+                        let mut clip = Clip { reps };
+                        match history.record_direct(id, created_ms, Direction::Up, dev, &cfg.device_name, &peer, &mut clip) {
+                            Ok(item) => {
+                                *active_id = Some(item.id);
+                                let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
+                            }
+                            Err(e) => warn!("定向上传历史记录失败: {e:#}"),
+                        }
                     }
                     None => {}
                 }

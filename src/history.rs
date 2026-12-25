@@ -229,18 +229,89 @@ impl History {
         })
     }
 
-    /// Persist a targeted-upload clip's file reps into `received/`, keeping
-    /// original names (different-content conflicts get `-2`/`-3`). No DB row and
-    /// no payload hashing, so very large streamed files stay cheap.
-    pub fn persist_direct(&self, clip: &Clip) -> Result<Vec<PathBuf>> {
-        let mut out = Vec::new();
-        for rep in &clip.reps {
-            let Some(name) = rep.file_name.as_deref() else { continue };
-            let dest = unique_named_file_path(&self.received_dir, name, &rep.payload, rep.len)?;
-            persist_payload(&rep.payload, &dest)?;
-            out.push(dest);
+    /// Record a targeted (direct) transfer in history. `Down`: persist file reps
+    /// into `received/` (original names, `-2`/`-3` conflicts). `Up`: keep the
+    /// sender's original paths (no copy). Uses a metadata-only hash so very large
+    /// files are not re-read just to hash them.
+    pub fn record_direct(
+        &mut self,
+        id: [u8; 16],
+        created_ms: u64,
+        dir: Direction,
+        from_device: [u8; 16],
+        source: &str,
+        peer_name: &str,
+        clip: &mut Clip,
+    ) -> Result<HistoryItem> {
+        let id_hex = hex::encode(id);
+        let source_label = if !source.trim().is_empty() {
+            source.trim().to_string()
+        } else {
+            hex::encode(from_device)[..8].to_string()
+        };
+        let sha_hex = hex::encode(clip.content_sha256_meta()?);
+        let total_bytes = clip.total_bytes();
+        let (kind, primary_mime, _) = summarize(clip)?;
+        let names: Vec<&str> = clip.reps.iter().filter_map(|r| r.file_name.as_deref()).collect();
+        let base_preview = if names.len() == 1 {
+            names[0].to_string()
+        } else {
+            format!("{} (+{} 个文件)", names.first().copied().unwrap_or("file"), names.len() - 1)
+        };
+        let preview = match dir {
+            Direction::Up => format!("→ {peer_name}: {base_preview}"),
+            Direction::Down => format!("← {peer_name}: {base_preview}"),
+        };
+        let mut primary_local_path: Option<PathBuf> = None;
+        let mut stored_paths: Vec<Option<PathBuf>> = Vec::with_capacity(clip.reps.len());
+        for rep in clip.reps.iter_mut() {
+            if rep.file_name.is_some() {
+                let name = rep.file_name.as_deref().unwrap();
+                let dest = match (dir, &rep.payload) {
+                    (Direction::Up, Payload::File(p)) => p.clone(),
+                    _ => {
+                        let d = unique_named_file_path(&self.received_dir, name, &rep.payload, rep.len)?;
+                        persist_payload(&rep.payload, &d)?;
+                        rep.payload = Payload::File(d.clone());
+                        d
+                    }
+                };
+                if primary_local_path.is_none() {
+                    primary_local_path = Some(dest.clone());
+                }
+                stored_paths.push(Some(dest));
+            } else {
+                stored_paths.push(None);
+            }
         }
-        Ok(out)
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO items
+                (id, created_ms, direction, from_device, kind, primary_mime, preview, total_bytes, sha256, local_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                &id_hex, created_ms as i64, dir.as_str(), &source_label, &kind, &primary_mime, &preview,
+                total_bytes as i64, &sha_hex,
+                primary_local_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            ],
+        )?;
+        for (idx, rep) in clip.reps.iter().enumerate() {
+            let blob_path = stored_paths[idx].as_ref().map(|p| p.to_string_lossy().into_owned());
+            let inline: Option<&[u8]> = match (&stored_paths[idx], &rep.payload) {
+                (None, Payload::Mem(v)) => Some(v.as_slice()),
+                _ => None,
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO item_reps (item_id, idx, mime, len, file_name, blob_path, inline_data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![&id_hex, idx as i64, &rep.mime, rep.len as i64, &rep.file_name, &blob_path, inline],
+            )?;
+        }
+        tx.commit()?;
+        Ok(HistoryItem {
+            id: id_hex, created_ms, direction: dir, from_device: source_label, kind, primary_mime,
+            preview, total_bytes, sha256: sha_hex, local_path: primary_local_path,
+        })
     }
 
     pub fn list(&self, limit: usize) -> Result<Vec<HistoryItem>> {
@@ -693,6 +764,52 @@ mod tests {
         assert!(file_path.exists());
         assert_eq!(h.list(10).unwrap().len(), 1);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::*;
+
+    fn tmp() -> (PathBuf, History) {
+        let dir = std::env::temp_dir().join(format!("sy-direct-{}", hex::encode(sy_proto::random_bytes::<8>().unwrap())));
+        let h = History::open(&dir.join("h.db"), &dir.join("blobs"), &dir.join("files")).unwrap();
+        (dir, h)
+    }
+
+    #[test]
+    fn direct_down_persists_to_received_and_records() {
+        let (dir, mut h) = tmp();
+        let mut clip = Clip { reps: vec![Rep {
+            mime: "application/octet-stream".into(), len: 3, file_name: Some("a.txt".into()),
+            payload: Payload::Mem(Arc::new(b"abc".to_vec())),
+        }] };
+        let item = h.record_direct([1;16], 100, Direction::Down, [9;16], "K70", "K70", &mut clip).unwrap();
+        assert_eq!(item.kind, "file");
+        assert!(item.preview.contains("← K70"));
+        let lp = item.local_path.unwrap();
+        assert!(lp.starts_with(dir.join("received")));
+        assert_eq!(lp.file_name().unwrap().to_string_lossy(), "a.txt");
+        assert_eq!(std::fs::read(&lp).unwrap(), b"abc");
+        assert_eq!(h.list(10).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn direct_up_keeps_original_path_no_copy() {
+        let (dir, mut h) = tmp();
+        let src = dir.join("orig.bin");
+        std::fs::write(&src, b"xyz").unwrap();
+        let mut clip = Clip { reps: vec![Rep {
+            mime: "application/octet-stream".into(), len: 3, file_name: Some("orig.bin".into()),
+            payload: Payload::File(src.clone()),
+        }] };
+        let item = h.record_direct([2;16], 200, Direction::Up, [1;16], "me", "K70", &mut clip).unwrap();
+        assert!(item.preview.contains("→ K70"));
+        assert_eq!(item.local_path.unwrap(), src);
+        // received/ must stay empty (no copy of the sender's own file)
+        assert_eq!(std::fs::read_dir(dir.join("received")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -113,6 +113,22 @@ impl Clip {
         }
         Ok(h.finalize().into())
     }
+
+    /// Hash of metadata only (mime/name/len), skipping payload bytes. Used for
+    /// targeted transfers so very large files need not be re-read for hashing.
+    pub fn content_sha256_meta(&self) -> Result<[u8; 32]> {
+        let mut h = Sha256::new();
+        for r in &self.reps {
+            h.update(r.mime.as_bytes());
+            h.update([0]);
+            if let Some(name) = &r.file_name {
+                h.update(name.as_bytes());
+            }
+            h.update([0]);
+            h.update(r.len.to_le_bytes());
+        }
+        Ok(h.finalize().into())
+    }
 }
 
 static SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
