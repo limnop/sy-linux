@@ -40,7 +40,7 @@ struct ServerPreset {
 
 const SERVER_PRESETS: &[ServerPreset] = &[ServerPreset {
     label: "主服务器 (sync)",
-    addr: "123.249.80.39:7788",
+    addr: "syclip.limnop.com:7788",
     cert_sha256: "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18",
 }];
 
@@ -796,20 +796,20 @@ fn draw(f: &mut Frame, app: &mut App) {
             Some(p) => Span::styled(p.display().to_string(), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
             None => Span::styled("（无独立文件，数据库内联）", Style::default().fg(Color::DarkGray)),
         };
+        let source_label = if it.from_device.len() == 32 && it.from_device.bytes().all(|b| b.is_ascii_hexdigit()) {
+            format!("设备 ID {}", &it.from_device[..8])
+        } else {
+            format!("用户名 {}", it.from_device)
+        };
         vec![
             Line::from(vec![Span::styled("存放位置: ", Style::default().fg(Color::Cyan)), path_span]),
             Line::from(format!(
-                "{} | {} ({}) | {} | {} | 设备 {}",
+                "{} | {} ({}) | {} | {} | {source_label}",
                 dir_str,
                 it.kind,
                 it.primary_mime,
                 fmt_bytes(it.total_bytes),
                 fmt_unix_ms(it.created_ms),
-                if it.from_device.len() == 32 && it.from_device.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    &it.from_device[..8]
-                } else {
-                    it.from_device.as_str()
-                }
             )),
             Line::from(Span::styled(
                 format!("SHA256: {}", &it.sha256[..it.sha256.len().min(24)]),
@@ -896,7 +896,7 @@ fn draw_pair_modal(f: &mut Frame, modal: &PairModal) {
         )));
     }
     lines.push(Line::from(Span::styled(
-        format!("{}用户名 (同步圈): {}{}", prefix(3), modal.username, cursor(3)),
+        format!("{}圈子名: {}{}", prefix(3), modal.username, cursor(3)),
         row_style(3),
     )));
     if modal.mode == PairMode::Join {
@@ -936,7 +936,7 @@ fn draw_settings_modal(f: &mut Frame, modal: &SettingsModal) {
     let area = centered_rect(58, 13, f.area());
     f.render_widget(Clear, area);
     let labels = [
-        "本机来源名称 (文件命名):      ",
+        "用户名 (文件命名):      ",
         "历史最多保留条数 (0=不限):    ",
         "历史保留时长/小时 (0=不限):   ",
         "历史总容量上限/MiB (0=不限):  ",

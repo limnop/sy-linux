@@ -15,9 +15,9 @@ use std::io::Write;
 const USAGE: &str = "usage:
   sy                               open the interactive history TUI
   sy tui                           open the interactive history TUI
-  sy register <ip:port> <username> create a new sync circle (一次性 Aegis 二维码)
-  sy join <ip:port> <username>     join an existing sync circle with Aegis 6-digit code
-  sy circle status|delete|cancel [HOST:PORT USER SHA256]
+  sy register <ip:port> <circle-name> create a new sync circle (一次性 Aegis 二维码)
+  sy join <ip:port> <circle-name>     join an existing sync circle with Aegis 6-digit code
+  sy circle status|delete|cancel [HOST:PORT CIRCLE_NAME SHA256]
   sy daemon                        run the background sync daemon
   sy history [limit]               list recent local clipboard history";
 

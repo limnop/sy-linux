@@ -86,7 +86,7 @@ pub async fn manage(args: &[String]) -> Result<()> {
         Some("status") => 0,
         Some("delete") => 1,
         Some("cancel") => 2,
-        _ => bail!("circle status|delete|cancel [HOST:PORT USER SHA256]"),
+        _ => bail!("circle status|delete|cancel [HOST:PORT CIRCLE_NAME SHA256]"),
     };
     let (server, user, pin, device, token) = match &args[1..] {
         [] => local()?,
@@ -101,14 +101,14 @@ pub async fn manage(args: &[String]) -> Result<()> {
                 None,
             )
         }
-        _ => bail!("circle status|delete|cancel [HOST:PORT USER SHA256]"),
+        _ => bail!("circle status|delete|cancel [HOST:PORT CIRCLE_NAME SHA256]"),
     };
     let mut confirmation = String::new();
     if action == 1 {
         println!(
             "即将注销 {server} 上的「{user}」。15 分钟后永久删除圈子及全部设备授权，本地历史保留。"
         );
-        confirmation = ask("第一次确认，请重新输入圈名：")?;
+        confirmation = ask("第一次确认，请重新输入圈子名：")?;
         ensure!(confirmation == user, "已中止");
         ensure!(
             ask("最终确认，输入 DELETE 发起注销：")? == "DELETE",
