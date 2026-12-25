@@ -3,12 +3,15 @@
 //! Layout under `~/.local/share/sy/`:
 //!   history.db                         SQLite (WAL mode)
 //!   blobs/<YYYYMMDD-HHMMSS>-<src>.<ext> Non-file binary/large representations (images, large text)
-//!   files/<YYYYMMDD-HHMMSS>-<src>.<ext> Copied files (re-exposed via text/uri-list)
+//!   files/<original name>               Copied files keep their original name; a name
+//!                                       clash with different content gets a `-2`, `-3`…
+//!                                       suffix, identical content reuses the stored file.
 
 use crate::clip::{Clip, INLINE_THRESHOLD, Payload, Rep, sanitize_file_name};
 use crate::config;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -159,13 +162,11 @@ impl History {
                 || matches!(rep.payload, Payload::File(_));
 
             if must_persist_file {
-                let ext = rep
-                    .file_name
-                    .as_deref()
-                    .and_then(extract_ext)
-                    .unwrap_or_else(|| mime_ext(&rep.mime).to_string());
-                let target_dir = if rep.file_name.is_some() { &self.files_dir } else { &self.blobs_dir };
-                let dest = unique_synced_path(target_dir, created_ms, &source_label, &ext);
+                let dest = if let Some(name) = rep.file_name.as_deref() {
+                    unique_named_file_path(&self.files_dir, name, &rep.payload, rep.len)?
+                } else {
+                    unique_synced_path(&self.blobs_dir, created_ms, &source_label, mime_ext(&rep.mime))
+                };
                 persist_payload(&rep.payload, &dest)?;
                 rep.payload = Payload::File(dest.clone());
                 if primary_local_path.is_none()
@@ -292,6 +293,9 @@ impl History {
         let n = tx.execute("DELETE FROM items WHERE id = ?1", [id])?;
         tx.commit()?;
         for p in paths {
+            if path_still_referenced(&self.conn, &p) {
+                continue;
+            }
             let _ = std::fs::remove_file(&p);
             if let Some(parent) = p.parent() {
                 if parent.starts_with(&self.files_dir) && parent != self.files_dir {
@@ -365,6 +369,9 @@ impl History {
         tx.commit()?;
 
         for p in paths_to_unlink {
+            if path_still_referenced(&self.conn, &p) {
+                continue;
+            }
             let _ = std::fs::remove_file(&p);
             if let Some(parent) = p.parent() {
                 if parent.starts_with(&self.files_dir) && parent != self.files_dir {
@@ -434,11 +441,52 @@ fn sanitize_source_label(raw: &str) -> String {
     }
 }
 
-fn extract_ext(raw_name: &str) -> Option<String> {
-    let clean = sanitize_file_name(raw_name);
-    let (_, ext) = clean.rsplit_once('.')?;
-    let ext: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
-    if ext.is_empty() { None } else { Some(ext.to_ascii_lowercase()) }
+/// Pick a destination for a copied file that keeps its original (sanitized)
+/// name. If the name is taken by identical content, reuse that file; if the
+/// content differs, try `<stem>-2.<ext>`, `<stem>-3.<ext>`, …
+fn unique_named_file_path(dir: &Path, raw_name: &str, payload: &Payload, len: u64) -> Result<PathBuf> {
+    let name = sanitize_file_name(raw_name);
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name.as_str(), String::new()),
+    };
+    let mut incoming: Option<[u8; 32]> = None;
+    for n in 1..=10_000u32 {
+        let cand = dir.join(if n == 1 { name.clone() } else { format!("{stem}-{n}{ext}") });
+        let Ok(meta) = std::fs::metadata(&cand) else { return Ok(cand) };
+        if !meta.is_file() || meta.len() != len {
+            continue;
+        }
+        let digest = match incoming {
+            Some(d) => d,
+            None => {
+                let mut h = Sha256::new();
+                payload.sha256_update(&mut h)?;
+                let d: [u8; 32] = h.finalize().into();
+                incoming = Some(d);
+                d
+            }
+        };
+        let mut h = Sha256::new();
+        if Payload::File(cand.clone()).sha256_update(&mut h).is_ok()
+            && <[u8; 32]>::from(h.finalize()) == digest
+        {
+            return Ok(cand);
+        }
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    Ok(dir.join(format!("{stem}-{now}{ext}")))
+}
+
+/// Whether any remaining history row still points at this stored path.
+fn path_still_referenced(conn: &Connection, path: &Path) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM item_reps WHERE blob_path = ?1)",
+        params![path.to_string_lossy().as_ref()],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(true)
 }
 
 fn unique_synced_path(dir: &Path, created_ms: u64, source: &str, ext: &str) -> PathBuf {
@@ -537,6 +585,37 @@ mod tests {
     }
 
     #[test]
+    fn named_file_keeps_original_name_and_numbers_conflicts() {
+        let (dir, mut h) = tmp_history();
+        let make = |name: &str, bytes: &[u8]| Clip { reps: vec![Rep {
+            mime: "application/octet-stream".into(), len: bytes.len() as u64,
+            file_name: Some(name.into()), payload: Payload::Mem(Arc::new(bytes.to_vec())),
+        }] };
+        let a = h.record([1;16], 100, Direction::Down, [0;16], "a", &mut make("doc.txt", b"aaa")).unwrap();
+        assert_eq!(a.local_path.as_ref().unwrap().file_name().unwrap().to_string_lossy(), "doc.txt");
+
+        // Same name, different content -> numbered suffix before the extension.
+        let b = h.record([2;16], 200, Direction::Down, [0;16], "b", &mut make("doc.txt", b"bbb")).unwrap();
+        assert_eq!(b.local_path.as_ref().unwrap().file_name().unwrap().to_string_lossy(), "doc-2.txt");
+
+        // Same name and content inside a different (multi-rep) clip -> reuse the stored file.
+        let mut dup = make("doc.txt", b"aaa");
+        dup.reps.push(Rep {
+            mime: "text/plain".into(), len: 1, file_name: Some("note.txt".into()),
+            payload: Payload::Mem(Arc::new(b"n".to_vec())),
+        });
+        let c = h.record([3;16], 300, Direction::Down, [0;16], "c", &mut dup).unwrap();
+        assert_eq!(c.local_path, a.local_path);
+
+        // Deleting one referencing item must not unlink the shared file.
+        assert!(h.delete(&c.id).unwrap());
+        assert!(a.local_path.as_ref().unwrap().exists());
+        assert!(h.delete(&a.id).unwrap());
+        assert!(!a.local_path.as_ref().unwrap().exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn record_load_and_prune() {
         let (dir, mut h) = tmp_history();
         let now = now_ms();
@@ -584,7 +663,7 @@ mod tests {
         let file_path = it3.local_path.clone().unwrap();
         assert!(file_path.exists());
         let file_name = file_path.file_name().unwrap().to_string_lossy();
-        assert!(file_name.ends_with("-Pixel-9.txt"), "unexpected file_name: {file_name}");
+        assert_eq!(file_name, "doc.txt", "unexpected file_name: {file_name}");
 
         assert_eq!(h.list(10).unwrap().len(), 3);
         let loaded = h.load_clip(&it3.id).unwrap().unwrap();

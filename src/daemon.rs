@@ -702,7 +702,7 @@ mod tests {
         assert_eq!(item.sha256, hex::encode(orig_sha));
         let lp = item.local_path.as_ref().unwrap();
         assert!(lp.exists());
-        assert!(lp.file_name().unwrap().to_string_lossy().ends_with("-Pixel-9.bin"));
+        assert_eq!(lp.file_name().unwrap().to_string_lossy(), "big.bin");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
