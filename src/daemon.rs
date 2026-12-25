@@ -232,6 +232,14 @@ async fn handle_ipc(
             }
             None => Err(anyhow!("未连接服务器")),
         },
+        IpcCmd::Kick(target) => match ctrl {
+            Some(tx) => match hex::decode(&target).ok().and_then(|b| <[u8; 16]>::try_from(b).ok()) {
+                Some(t) if cfg.device_id().ok() == Some(t) => Err(anyhow!("不能踢出本机")),
+                Some(t) => tx.send(CtrlMsg::Frame(Frame::KickDevice { target: t })).map_err(|_| anyhow!("控制通道已关闭")),
+                None => Err(anyhow!("无效设备 ID")),
+            },
+            None => Err(anyhow!("未连接服务器")),
+        },
         IpcCmd::Devices | IpcCmd::UploadStatus => unreachable!(),
     };
     ipc::write_reply(stream, reply).await;

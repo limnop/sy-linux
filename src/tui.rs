@@ -46,7 +46,7 @@ struct ServerPreset {
 
 const SERVER_PRESETS: &[ServerPreset] = &[ServerPreset {
     label: "主服务器 (sync)",
-    addr: "syclip.limnop.com:7788",
+    addr: "sy.limnop.com:7788",
     cert_sha256: "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18",
 }];
 
@@ -601,6 +601,26 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, picker: Picke
 
         // 0. Topology view
         if let Some(view) = app.topology.as_mut() {
+            if let Some((target_id, target_name)) = view.confirm_kick.clone() {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        view.confirm_kick = None;
+                        match ipc::send_cmd(&IpcCmd::Kick(target_id)) {
+                            Ok(()) => {
+                                view.status = format!("已发送踢出请求: {target_name}");
+                                view.poll();
+                            }
+                            Err(e) => view.status = format!("踢出失败: {e}"),
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        view.confirm_kick = None;
+                        view.status = "已取消踢出".into();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if view.upload_input.is_some() {
                 let mut input = view.upload_input.take().unwrap();
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -647,6 +667,15 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, picker: Picke
                 }
                 KeyCode::Char('A') => view.issue_probe(None),
                 KeyCode::Char('R') => view.refresh(),
+                KeyCode::Char('K') => {
+                    if let Some(dev) = view.selected() {
+                        if dev.device_id == view.self_id {
+                            view.status = "不能踢出本机".into();
+                        } else {
+                            view.confirm_kick = Some((dev.device_id.clone(), dev.name.clone()));
+                        }
+                    }
+                }
                 KeyCode::Char(c) if c.is_ascii_lowercase() => view.select_letter(c),
                 _ => {}
             }
@@ -834,6 +863,7 @@ struct TopologyView {
     last_poll_ms: u64,
     upload_input: Option<UploadInput>,
     upload: UploadState,
+    confirm_kick: Option<(String, String)>,
 }
 
 impl TopologyView {
@@ -843,7 +873,7 @@ impl TopologyView {
             devices: Vec::new(), events: HashMap::new(), sel: 0,
             probe_start_ms: None, outgoing: false, last_self_response_ms: 0,
             status: String::new(), tick: 0, last_poll_ms: 0,
-            upload_input: None, upload: UploadState::default(),
+            upload_input: None, upload: UploadState::default(), confirm_kick: None,
         };
         v.poll();
         // Loaded historical responses must not animate or count as "live".
@@ -1250,6 +1280,9 @@ fn draw_topology(f: &mut Frame, area: Rect, view: &TopologyView) {
         l.push(Line::from(""));
         l.push(Line::from(Span::styled("Enter 请求选中设备响应", Style::default().fg(Color::Gray))));
         l.push(Line::from(Span::styled("U 上传文件到该设备", Style::default().fg(Color::Yellow))));
+        if !is_self {
+            l.push(Line::from(Span::styled("K 踢出圈子", Style::default().fg(Color::Red))));
+        }
         l.push(Line::from(Span::styled("A 请求全体设备响应", Style::default().fg(Color::LightRed))));
         l.push(Line::from(Span::styled("R 刷新设备列表", Style::default().fg(Color::Gray))));
         l.push(Line::from(Span::styled("注意: 请求会暴露各设备连接状态", Style::default().fg(Color::DarkGray))));
@@ -1291,17 +1324,24 @@ fn draw(f: &mut Frame, app: &mut App) {
 
     if let Some(view) = &app.topology {
         draw_topology(f, root[1], view);
-        let footer = if view.upload.phase == "active" {
+        let footer = if let Some((_, name)) = &view.confirm_kick {
+            format!(" 确认将「{name}」踢出圈子？将断开连接并吊销授权  [y/Enter 确认 | Esc/n 取消] ")
+        } else if view.upload.phase == "active" {
             let pct = if view.upload.total > 0 { view.upload.sent * 100 / view.upload.total } else { 0 };
             format!(" 上传中 {} : {}% ({}/{})  |  Shift+P 返回 ", view.upload.name, pct, fmt_bytes(view.upload.sent), fmt_bytes(view.upload.total))
         } else if view.upload.phase == "error" {
             format!(" 上传失败: {}  |  Shift+P 返回 ", view.upload.error)
         } else if view.status.is_empty() {
-            " ↑↓←→ 选择 | a-z 直选 | Enter 请求选中 | U 上传文件 | A 请求全体 | R 刷新 | Shift+P 返回 ".to_string()
+            " ↑↓←→ 选择 | a-z 直选 | Enter 请求选中 | U 上传 | K 踢出圈子 | A 请求全体 | R 刷新 | Shift+P 返回 ".to_string()
         } else {
-            format!(" {}  |  U 上传 | A 请求全体 | R 刷新 | Shift+P 返回 ", view.status)
+            format!(" {}  |  U 上传 | K 踢出 | A 请求全体 | R 刷新 | Shift+P 返回 ", view.status)
         };
-        f.render_widget(Paragraph::new(footer).style(Style::default().fg(Color::Gray)), root[2]);
+        let footer_style = if view.confirm_kick.is_some() {
+            Style::default().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        f.render_widget(Paragraph::new(footer).style(footer_style), root[2]);
         return;
     }
 

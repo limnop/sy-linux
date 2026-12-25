@@ -28,6 +28,7 @@ pub enum IpcCmd {
     RefreshDevices,
     Upload { target: String, paths: Vec<String> },
     UploadStatus,
+    Kick(String),
 }
 
 pub fn socket_path() -> PathBuf {
@@ -89,6 +90,10 @@ pub async fn read_cmd(stream: &mut UnixStream) -> Result<IpcCmd> {
         let paths: Vec<String> = serde_json::from_str(json).map_err(|e| anyhow!("bad paths json: {e}"))?;
         if target.is_empty() || paths.is_empty() { bail!("upload needs target and paths"); }
         Ok(IpcCmd::Upload { target, paths })
+    } else if let Some(target) = trimmed.strip_prefix("KICK ") {
+        let t = target.trim();
+        if t.is_empty() { bail!("kick needs target device id"); }
+        Ok(IpcCmd::Kick(t.to_string()))
     } else {
         bail!("unknown ipc command")
     }
@@ -123,6 +128,7 @@ fn wire(cmd: &IpcCmd) -> String {
         IpcCmd::Probe(Some(t)) => format!("PROBE {t}\n"),
         IpcCmd::UploadStatus => "UPLOAD_STATUS\n".to_string(),
         IpcCmd::Upload { target, paths } => format!("UPLOAD {} {}\n", target, serde_json::to_string(paths).unwrap_or_else(|_| "[]".into())),
+        IpcCmd::Kick(t) => format!("KICK {t}\n"),
     }
 }
 
