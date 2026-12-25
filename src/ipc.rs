@@ -4,6 +4,9 @@
 //!   PING           -> OK
 //!   RECOPY <id>    -> OK | ERR <msg>
 //!   RELOAD         -> OK | ERR <msg>
+//!   DEVICES        -> OK <json> | ERR <msg>   (roster + latest probe events)
+//!   PROBE [hex]    -> OK | ERR <msg>          (no arg = all devices)
+//!   REFRESH_DEVICES-> OK | ERR <msg>
 
 use crate::config;
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,6 +23,11 @@ pub enum IpcCmd {
     Ping,
     Recopy(String),
     Reload,
+    Devices,
+    Probe(Option<String>),
+    RefreshDevices,
+    Upload { target: String, paths: Vec<String> },
+    UploadStatus,
 }
 
 pub fn socket_path() -> PathBuf {
@@ -63,6 +71,24 @@ pub async fn read_cmd(stream: &mut UnixStream) -> Result<IpcCmd> {
             bail!("missing item id");
         }
         Ok(IpcCmd::Recopy(id.to_string()))
+    } else if trimmed == "DEVICES" {
+        Ok(IpcCmd::Devices)
+    } else if trimmed == "REFRESH_DEVICES" {
+        Ok(IpcCmd::RefreshDevices)
+    } else if trimmed == "PROBE" {
+        Ok(IpcCmd::Probe(None))
+    } else if let Some(target) = trimmed.strip_prefix("PROBE ") {
+        let t = target.trim();
+        if t.is_empty() { Ok(IpcCmd::Probe(None)) } else { Ok(IpcCmd::Probe(Some(t.to_string()))) }
+    } else if trimmed == "UPLOAD_STATUS" {
+        Ok(IpcCmd::UploadStatus)
+    } else if let Some(rest) = trimmed.strip_prefix("UPLOAD ") {
+        let mut parts = rest.splitn(2, ' ');
+        let target = parts.next().unwrap_or("").trim().to_string();
+        let json = parts.next().unwrap_or("[]");
+        let paths: Vec<String> = serde_json::from_str(json).map_err(|e| anyhow!("bad paths json: {e}"))?;
+        if target.is_empty() || paths.is_empty() { bail!("upload needs target and paths"); }
+        Ok(IpcCmd::Upload { target, paths })
     } else {
         bail!("unknown ipc command")
     }
@@ -77,24 +103,60 @@ pub async fn write_reply(stream: &mut UnixStream, res: Result<()>) {
     let _ = stream.shutdown().await;
 }
 
-/// Synchronous client helper for the TUI thread.
-pub fn send_cmd(cmd: &IpcCmd) -> Result<()> {
+pub async fn write_data_reply(stream: &mut UnixStream, res: Result<String>) {
+    let line = match res {
+        Ok(json) => format!("OK {}\n", json.replace('\n', " ")),
+        Err(e) => format!("ERR {}\n", e.to_string().replace('\n', " ")),
+    };
+    let _ = stream.write_all(line.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+fn wire(cmd: &IpcCmd) -> String {
+    match cmd {
+        IpcCmd::Ping => "PING\n".to_string(),
+        IpcCmd::Reload => "RELOAD\n".to_string(),
+        IpcCmd::Recopy(id) => format!("RECOPY {id}\n"),
+        IpcCmd::Devices => "DEVICES\n".to_string(),
+        IpcCmd::RefreshDevices => "REFRESH_DEVICES\n".to_string(),
+        IpcCmd::Probe(None) => "PROBE\n".to_string(),
+        IpcCmd::Probe(Some(t)) => format!("PROBE {t}\n"),
+        IpcCmd::UploadStatus => "UPLOAD_STATUS\n".to_string(),
+        IpcCmd::Upload { target, paths } => format!("UPLOAD {} {}\n", target, serde_json::to_string(paths).unwrap_or_else(|_| "[]".into())),
+    }
+}
+
+fn round_trip(cmd: &IpcCmd) -> Result<String> {
     let path = socket_path();
     let mut stream = StdUnixStream::connect(&path).map_err(|_| anyhow!("守护进程未运行 (请先启动 `sy daemon`)"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let wire = match cmd {
-        IpcCmd::Ping => "PING\n".to_string(),
-        IpcCmd::Reload => "RELOAD\n".to_string(),
-        IpcCmd::Recopy(id) => format!("RECOPY {id}\n"),
-    };
-    stream.write_all(wire.as_bytes())?;
+    stream.write_all(wire(cmd).as_bytes())?;
     let mut reader = BufReader::new(stream);
     let mut reply = String::new();
     reader.read_line(&mut reply)?;
-    let r = reply.trim();
+    Ok(reply.trim().to_string())
+}
+
+/// Synchronous client helper for the TUI thread (no data reply).
+pub fn send_cmd(cmd: &IpcCmd) -> Result<()> {
+    let r = round_trip(cmd)?;
     if r == "OK" {
         Ok(())
+    } else if let Some(msg) = r.strip_prefix("ERR ") {
+        bail!("{msg}")
+    } else {
+        bail!("unexpected ipc reply: {r}")
+    }
+}
+
+/// Synchronous client helper expecting an `OK <json>` data reply.
+pub fn send_cmd_data(cmd: &IpcCmd) -> Result<String> {
+    let r = round_trip(cmd)?;
+    if let Some(json) = r.strip_prefix("OK ") {
+        Ok(json.to_string())
+    } else if r == "OK" {
+        Ok(String::new())
     } else if let Some(msg) = r.strip_prefix("ERR ") {
         bail!("{msg}")
     } else {

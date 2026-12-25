@@ -11,8 +11,12 @@ use crate::config::{self, Config};
 use crate::history::{Direction, History, HistoryItem};
 use crate::ipc::{self, IpcCmd};
 use crate::net;
+use crate::probe::{DeviceInfo, EventKind, ProbeEvent, ProbeState, LIVE_WINDOW_MS};
+use crate::upload::UploadState;
+use crate::clip::file_uri_to_path;
+use std::path::Path;
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::backend::CrosstermBackend;
@@ -25,8 +29,10 @@ use ratatui_image::StatefulImage;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
 use std::io;
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use unicode_width::UnicodeWidthStr;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -180,6 +186,8 @@ struct App {
     search_query: String,
     settings: Option<SettingsModal>,
     pair: Option<PairModal>,
+    topology: Option<TopologyView>,
+    session_start_ms: u64,
 }
 
 impl App {
@@ -202,6 +210,8 @@ impl App {
             search_query: String::new(),
             settings: None,
             pair: None,
+            topology: None,
+            session_start_ms: now_ms(),
         };
         app.refresh();
         Ok(app)
@@ -443,6 +453,7 @@ impl App {
                         device_id: hex::encode(device),
                         device_name: dev_name,
                         max_item_bytes: existing_cfg.as_ref().map(|c| c.max_item_bytes).unwrap_or(config::DEFAULT_MAX_ITEM),
+                        direct_upload_max_bytes: existing_cfg.as_ref().map(|c| c.direct_upload_max_bytes).unwrap_or(config::DEFAULT_DIRECT_UPLOAD_MAX),
                         sync_primary: existing_cfg.as_ref().map(|c| c.sync_primary).unwrap_or(false),
                         history_max_items: existing_cfg.as_ref().map(|c| c.history_max_items).unwrap_or(config::DEFAULT_HISTORY_MAX_ITEMS),
                         history_max_age_secs: existing_cfg.as_ref().map(|c| c.history_max_age_secs).unwrap_or(config::DEFAULT_HISTORY_MAX_AGE_SECS),
@@ -513,7 +524,7 @@ impl App {
 pub fn run() -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -522,7 +533,7 @@ pub fn run() -> Result<()> {
     let res = run_loop(&mut terminal, picker);
 
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableBracketedPaste);
     let _ = terminal.show_cursor();
     res
 }
@@ -531,13 +542,82 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, picker: Picke
     let mut app = App::new(picker)?;
     loop {
         app.poll_pair_result();
+        if let Some(view) = app.topology.as_mut() {
+            view.tick = view.tick.wrapping_add(1);
+            if now_ms().saturating_sub(view.last_poll_ms) >= 300 { view.poll(); }
+        }
         terminal.draw(|f| draw(f, &mut app))?;
-        let poll_ms = if app.pair.as_ref().is_some_and(|m| m.pending.is_some()) { 80 } else { 250 };
+        let poll_ms = if app.topology.is_some() { 100 }
+            else if app.pair.as_ref().is_some_and(|m| m.pending.is_some()) { 80 }
+            else { 250 };
         if !event::poll(Duration::from_millis(poll_ms))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else { continue };
+        let ev = event::read()?;
+        if let Event::Paste(text) = ev {
+            if let Some(view) = app.topology.as_mut() {
+                if let Some(input) = view.upload_input.as_mut() {
+                    input.paste(&text);
+                }
+            }
+            continue;
+        }
+        let Event::Key(key) = ev else { continue };
         if key.kind != KeyEventKind::Press {
+            continue;
+        }
+
+        // 0. Topology view
+        if let Some(view) = app.topology.as_mut() {
+            if view.upload_input.is_some() {
+                let mut input = view.upload_input.take().unwrap();
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let mut keep = true;
+                match key.code {
+                    KeyCode::Esc => keep = false,
+                    KeyCode::Enter => match input.submit() {
+                        Ok(msg) => { view.status = msg; keep = false; view.poll(); }
+                        Err(e) => input.error = e,
+                    },
+                    KeyCode::Tab => input.accept_suggestion(),
+                    KeyCode::Up => input.move_sel(-1),
+                    KeyCode::Down => input.move_sel(1),
+                    KeyCode::Backspace => input.pop_char(),
+                    KeyCode::Char(c) if !ctrl => input.push_char(c),
+                    _ => {}
+                }
+                if keep { view.upload_input = Some(input); }
+                continue;
+            }
+            match key.code {
+                KeyCode::Char('P') | KeyCode::Esc => app.topology = None,
+                KeyCode::Char('U') => {
+                    if let Some(dev) = view.selected() {
+                        if dev.device_id == view.self_id {
+                            view.status = "不能上传到本机".into();
+                        } else {
+                            let (t, n) = (dev.device_id.clone(), dev.name.clone());
+                            view.upload_input = Some(UploadInput::new(t, n));
+                        }
+                    }
+                }
+                KeyCode::Up | KeyCode::Left => view.move_sel(-1),
+                KeyCode::Down | KeyCode::Right => view.move_sel(1),
+                KeyCode::Enter => {
+                    if let Some(dev) = view.selected() {
+                        if dev.device_id == view.self_id {
+                            view.status = "本机是请求方，无需请求自身".into();
+                        } else {
+                            let id = dev.device_id.clone();
+                            view.issue_probe(Some(id));
+                        }
+                    }
+                }
+                KeyCode::Char('A') => view.issue_probe(None),
+                KeyCode::Char('R') => view.refresh(),
+                KeyCode::Char(c) if c.is_ascii_lowercase() => view.select_letter(c),
+                _ => {}
+            }
             continue;
         }
 
@@ -680,6 +760,11 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, picker: Picke
             KeyCode::Enter => app.recopy_selected(),
             KeyCode::Char('d') | KeyCode::Delete => app.delete_selected(),
             KeyCode::Char('p') => app.pair = Some(PairModal::new(&app.circle_name)),
+            KeyCode::Char('P') => {
+                let server = Config::load().map(|c| c.server).unwrap_or_default();
+                let self_id = Config::load().map(|c| c.device_id).unwrap_or_default();
+                app.topology = Some(TopologyView::new(server, self_id, app.session_start_ms));
+            }
             KeyCode::Char('s') => app.open_settings(),
             KeyCode::Char('/') => {
                 app.search_mode = true;
@@ -692,6 +777,459 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, picker: Picke
         }
     }
     Ok(())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Star-topology view of the circle's devices. No live online state: events are
+/// recorded only when this device probes or is probed. Left = topology, right =
+/// selected device detail. Shift+P toggles back to the history view.
+struct TopologyView {
+    server: String,
+    self_id: String,
+    session_start_ms: u64,
+    devices: Vec<DeviceInfo>,
+    events: HashMap<String, ProbeEvent>,
+    sel: usize,
+    /// Start of the current 5s animation window (outgoing probe or incoming notice).
+    probe_start_ms: Option<u64>,
+    outgoing: bool,
+    last_self_response_ms: u64,
+    status: String,
+    tick: usize,
+    last_poll_ms: u64,
+    upload_input: Option<UploadInput>,
+    upload: UploadState,
+}
+
+impl TopologyView {
+    fn new(server: String, self_id: String, session_start_ms: u64) -> Self {
+        let mut v = Self {
+            server, self_id, session_start_ms,
+            devices: Vec::new(), events: HashMap::new(), sel: 0,
+            probe_start_ms: None, outgoing: false, last_self_response_ms: 0,
+            status: String::new(), tick: 0, last_poll_ms: 0,
+            upload_input: None, upload: UploadState::default(),
+        };
+        v.poll();
+        // Loaded historical responses must not animate or count as "live".
+        v.last_self_response_ms = v.events.get(&v.self_id)
+            .filter(|e| e.kind == EventKind::Response).map(|e| e.unix_ms).unwrap_or(0);
+        v
+    }
+
+    fn poll(&mut self) {
+        let now = now_ms();
+        self.last_poll_ms = now;
+        if let Ok(json) = ipc::send_cmd_data(&IpcCmd::Devices) {
+            if let Ok(st) = serde_json::from_str::<ProbeState>(&json) {
+                self.devices = st.devices;
+                self.events = st.events;
+            }
+        }
+        if let Ok(json) = ipc::send_cmd_data(&IpcCmd::UploadStatus) {
+            if let Ok(st) = serde_json::from_str::<UploadState>(&json) {
+                self.upload = st;
+            }
+        }
+        if self.sel >= self.devices.len() {
+            self.sel = self.devices.len().saturating_sub(1);
+        }
+        // Detect an incoming probe: our own Response event advanced.
+        let self_resp = self.events.get(&self.self_id)
+            .filter(|e| e.kind == EventKind::Response).map(|e| e.unix_ms).unwrap_or(0);
+        if self_resp > self.last_self_response_ms {
+            self.probe_start_ms = Some(now);
+            self.outgoing = false;
+            self.last_self_response_ms = self_resp;
+        }
+        // Expire the animation window.
+        if let Some(start) = self.probe_start_ms {
+            if now >= start + 5000 { self.probe_start_ms = None; }
+        }
+    }
+
+    fn issue_probe(&mut self, target: Option<String>) {
+        let cmd = IpcCmd::Probe(target.clone());
+        match ipc::send_cmd(&cmd) {
+            Ok(()) => {
+                self.probe_start_ms = Some(now_ms());
+                self.outgoing = true;
+                self.status = if target.is_some() { "已请求选中设备响应…".into() } else { "已请求全体设备响应…".into() };
+            }
+            Err(e) => {
+                // Disconnected: daemon recorded a failed request for us.
+                self.probe_start_ms = Some(now_ms());
+                self.outgoing = true;
+                self.status = format!("请求失败: {e}");
+                self.poll();
+            }
+        }
+    }
+
+    fn refresh(&mut self) {
+        match ipc::send_cmd(&IpcCmd::RefreshDevices) {
+            Ok(()) => { self.status = "已请求刷新设备列表…".into(); self.poll(); }
+            Err(e) => self.status = format!("刷新失败: {e}"),
+        }
+    }
+
+    fn move_sel(&mut self, delta: isize) {
+        if self.devices.is_empty() { return; }
+        let cur = self.sel as isize;
+        self.sel = (cur + delta).rem_euclid(self.devices.len() as isize) as usize;
+    }
+
+    fn select_letter(&mut self, c: char) {
+        let idx = (c.to_ascii_lowercase() as u8).wrapping_sub(b'a') as usize;
+        if idx < self.devices.len() { self.sel = idx; }
+    }
+
+    fn selected(&self) -> Option<&DeviceInfo> {
+        self.devices.get(self.sel)
+    }
+
+    fn animating(&self, dev_id: &str, now: u64) -> bool {
+        let Some(start) = self.probe_start_ms else { return false };
+        if now >= start + 5000 { return false; }
+        if dev_id == self.self_id && self.outgoing { return true; }
+        self.events.get(dev_id).map_or(false, |e| e.unix_ms >= start)
+    }
+}
+
+/// (label, color) for a device's latest event. Bright green only for a response
+/// witnessed live this session and within 15 minutes; otherwise dim gray.
+fn probe_status(ev: Option<&ProbeEvent>, session_start: u64, now: u64) -> (&'static str, Color) {
+    match ev {
+        None => ("· 未响应", Color::DarkGray),
+        Some(e) => match (e.kind, e.ok) {
+            (EventKind::Request, true) => ("↗ 请求成功", Color::Red),
+            (EventKind::Request, false) => ("× 请求失败", Color::Red),
+            (EventKind::Response, true) => {
+                if e.unix_ms >= session_start && now.saturating_sub(e.unix_ms) <= LIVE_WINDOW_MS {
+                    ("↙ 响应成功", Color::Green)
+                } else {
+                    ("↙ 响应成功", Color::DarkGray)
+                }
+            }
+            (EventKind::Response, false) => ("· 未响应", Color::DarkGray),
+        }
+    }
+}
+
+fn home_dir() -> String {
+    std::env::var("HOME").unwrap_or_else(|_| "/".into())
+}
+
+fn expand_tilde(s: &str) -> String {
+    if s == "~" {
+        home_dir()
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        format!("{}/{}", home_dir(), rest)
+    } else {
+        s.to_string()
+    }
+}
+
+/// Readline-style path completion: list entries under the partial path's dir
+/// matching its prefix, directories first. Returns full paths.
+fn path_suggestions(input: &str) -> Vec<String> {
+    let expanded = expand_tilde(input);
+    let (dir, prefix) = if expanded.ends_with('/') || expanded.is_empty() {
+        (if expanded.is_empty() { ".".to_string() } else { expanded.clone() }, String::new())
+    } else {
+        let p = Path::new(&expanded);
+        let dir = p.parent().map(|d| d.to_string_lossy().into_owned()).filter(|d| !d.is_empty()).unwrap_or_else(|| ".".into());
+        let prefix = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        (dir, prefix)
+    };
+    let mut entries: Vec<(bool, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let full = if dir.ends_with('/') { format!("{dir}{name}") } else { format!("{dir}/{name}") };
+            entries.push((is_dir, full));
+        }
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    entries.into_iter().map(|(is_dir, p)| if is_dir { format!("{p}/") } else { p }).take(8).collect()
+}
+
+/// Decode pasted text (yazi file URIs or plain paths) into filesystem paths.
+fn parse_pasted_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("file://") {
+            if let Some(p) = file_uri_to_path(line) {
+                out.push(p.to_string_lossy().into_owned());
+            }
+        } else {
+            out.push(expand_tilde(line));
+        }
+    }
+    out
+}
+
+struct UploadInput {
+    target: String,
+    target_name: String,
+    text: String,
+    suggestions: Vec<String>,
+    sel: usize,
+    pasted: Option<Vec<String>>,
+    error: String,
+}
+
+impl UploadInput {
+    fn new(target: String, target_name: String) -> Self {
+        Self { target, target_name, text: String::new(), suggestions: Vec::new(), sel: 0, pasted: None, error: String::new() }
+    }
+
+    fn recompute(&mut self) {
+        self.suggestions = path_suggestions(&self.text);
+        self.sel = 0;
+        self.pasted = None;
+        self.error = String::new();
+    }
+
+    fn push_char(&mut self, c: char) {
+        self.text.push(c);
+        self.recompute();
+    }
+
+    fn pop_char(&mut self) {
+        self.text.pop();
+        self.recompute();
+    }
+
+    fn accept_suggestion(&mut self) {
+        if let Some(s) = self.suggestions.get(self.sel).cloned() {
+            self.text = s;
+            self.recompute();
+        }
+    }
+
+    fn move_sel(&mut self, delta: isize) {
+        if self.suggestions.is_empty() {
+            return;
+        }
+        self.sel = (self.sel as isize + delta).rem_euclid(self.suggestions.len() as isize) as usize;
+    }
+
+    fn paste(&mut self, text: &str) {
+        let paths = parse_pasted_paths(text);
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() == 1 {
+            self.text = paths[0].clone();
+            self.pasted = None;
+            self.recompute();
+        } else {
+            self.pasted = Some(paths);
+            self.error = String::new();
+        }
+    }
+
+    /// Resolve the paths to upload and fire the IPC. Returns Ok(status) on success.
+    fn submit(&mut self) -> Result<String, String> {
+        let paths: Vec<String> = if let Some(p) = &self.pasted {
+            p.clone()
+        } else {
+            let t = expand_tilde(self.text.trim());
+            if t.is_empty() { return Err("请输入文件路径".into()); }
+            vec![t]
+        };
+        for p in &paths {
+            if !Path::new(p).is_file() {
+                return Err(format!("不是有效文件: {p}"));
+            }
+        }
+        let cmd = IpcCmd::Upload { target: self.target.clone(), paths: paths.clone() };
+        match ipc::send_cmd(&cmd) {
+            Ok(()) => Ok(format!("已开始上传 {} 个文件到 {}", paths.len(), self.target_name)),
+            Err(e) => Err(format!("{e}")),
+        }
+    }
+}
+
+fn device_icon(device_type: &str) -> &'static str {
+    match device_type {
+        "phone" => "▯",
+        "computer" => "▣",
+        _ => "◌",
+    }
+}
+
+fn draw_upload_input(f: &mut Frame, area: Rect, input: &UploadInput) {
+    let h = (input.suggestions.len() as u16 + 4).clamp(5, 12);
+    let rect = Rect { x: area.x, y: area.y + area.height.saturating_sub(h), width: area.width, height: h };
+    f.render_widget(Clear, rect);
+    let block = Block::default().borders(Borders::ALL)
+        .title(format!(" 上传到 {} [Tab 补全 · Enter 上传 · Esc 取消] ", input.target_name))
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let prompt = if let Some(p) = &input.pasted {
+        format!("已粘贴 {} 个文件，Enter 上传", p.len())
+    } else {
+        format!("路径: {}_", input.text)
+    };
+    let mut lines = vec![Line::from(Span::styled(prompt, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)))];
+    if !input.error.is_empty() {
+        lines.push(Line::from(Span::styled(input.error.clone(), Style::default().fg(Color::Red))));
+    }
+    for (i, s) in input.suggestions.iter().enumerate() {
+        let style = if i == input.sel {
+            Style::default().bg(Color::Blue).fg(Color::White)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        lines.push(Line::from(Span::styled(s.clone(), style)));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_topology(f: &mut Frame, area: Rect, view: &TopologyView) {
+    let now = now_ms();
+    let cols = Layout::default()
+        .direction(LayoutDir::Horizontal)
+        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+        .split(area);
+    let (topo_area, detail_area) = (cols[0], cols[1]);
+
+    let block = Block::default().borders(Borders::ALL)
+        .title(" 圈子拓扑 [Shift+P 返回] ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(topo_area);
+    f.render_widget(block, topo_area);
+    if inner.width < 12 || inner.height < 5 {
+        f.render_widget(Paragraph::new("（区域过小）").style(Style::default().fg(Color::DarkGray)), inner);
+    } else {
+        let cx = inner.x + inner.width / 2;
+        let cy = inner.y + inner.height / 2;
+        let n = view.devices.len().max(1);
+        let rx = (inner.width / 2).saturating_sub(7) as f64;
+        let ry = (inner.height / 2).saturating_sub(2) as f64;
+
+        // Node anchor positions around an ellipse.
+        let mut anchors: Vec<(u16, u16)> = Vec::new();
+        for i in 0..view.devices.len() {
+            let angle = -std::f64::consts::FRAC_PI_2 + 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
+            let nx = (cx as f64 + rx * angle.cos()).round().clamp(inner.x as f64, (inner.x + inner.width - 1) as f64) as u16;
+            let ny = (cy as f64 + ry * angle.sin()).round().clamp(inner.y as f64, (inner.y + inner.height - 1) as f64) as u16;
+            anchors.push((nx, ny));
+        }
+        // Radial edges (drawn first, under labels).
+        for &(nx, ny) in &anchors {
+            let mut x0 = cx as i32; let mut y0 = cy as i32;
+            let x1 = nx as i32; let y1 = ny as i32;
+            let dx = (x1 - x0).abs(); let dy = -(y1 - y0).abs();
+            let sx = if x0 < x1 { 1 } else { -1 }; let sy = if y0 < y1 { 1 } else { -1 };
+            let mut err = dx + dy;
+            loop {
+                let dist_center = ((x0 - cx as i32).pow(2) + (y0 - cy as i32).pow(2)) as f64;
+                if dist_center > 16.0 && x0 >= inner.x as i32 && x0 < (inner.x + inner.width) as i32
+                    && y0 >= inner.y as i32 && y0 < (inner.y + inner.height) as i32 {
+                    if let Some(cell) = f.buffer_mut().cell_mut((x0 as u16, y0 as u16)) {
+                        if cell.symbol() == " " { cell.set_symbol("·").set_fg(Color::DarkGray); }
+                    }
+                }
+                if x0 == x1 && y0 == y1 { break; }
+                let e2 = 2 * err;
+                if e2 >= dy { err += dy; x0 += sx; }
+                if e2 <= dx { err += dx; y0 += sy; }
+            }
+        }
+        // Center server node.
+        let srv_label = "◈ 服务器";
+        let srv_w = UnicodeWidthStr::width(srv_label) as u16;
+        let sx = cx.saturating_sub(srv_w / 2).max(inner.x);
+        f.buffer_mut().set_string(sx, cy.saturating_sub(1), srv_label,
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+        let addr: String = view.server.chars().take(inner.width.saturating_sub(2) as usize).collect();
+        let aw = UnicodeWidthStr::width(addr.as_str()) as u16;
+        f.buffer_mut().set_string(cx.saturating_sub(aw / 2).max(inner.x), cy, &addr,
+            Style::default().fg(Color::DarkGray));
+
+        // Device nodes.
+        for (i, dev) in view.devices.iter().enumerate() {
+            let (nx, ny) = anchors[i];
+            let letter = (b'a' + (i as u8).min(25)) as char;
+            let is_self = dev.device_id == view.self_id;
+            let (status_label, color) = probe_status(view.events.get(&dev.device_id), view.session_start_ms, now);
+            let anim = view.animating(&dev.device_id, now);
+            let spin = if anim { SPINNER[view.tick % SPINNER.len()] } else { "" };
+            let name: String = dev.name.chars().take(10).collect();
+            let tag = if is_self { "本机" } else { "" };
+            let label = if anim {
+                format!("{spin}{letter} {} {name}{tag} {status_label}", device_icon(&dev.device_type))
+            } else {
+                format!("{letter} {} {name}{tag} {status_label}", device_icon(&dev.device_type))
+            };
+            let w = UnicodeWidthStr::width(label.as_str()) as u16;
+            let lx = (nx as i32 - w as i32 / 2).max(inner.x as i32) as u16;
+            let lx = lx.min(inner.x + inner.width.saturating_sub(w).max(inner.x));
+            let mut style = Style::default().fg(color);
+            if anim { style = style.add_modifier(Modifier::BOLD); }
+            if i == view.sel { style = style.bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD); }
+            f.buffer_mut().set_string(lx, ny, &label, style);
+        }
+    }
+
+    // Right: selected device detail.
+    let detail_block = Block::default().borders(Borders::ALL).title(" 设备详情 ");
+    let detail_inner = detail_block.inner(detail_area);
+    f.render_widget(detail_block, detail_area);
+    let lines: Vec<Line> = if let Some(dev) = view.selected() {
+        let is_self = dev.device_id == view.self_id;
+        let ev = view.events.get(&dev.device_id);
+        let (status_label, color) = probe_status(ev, view.session_start_ms, now);
+        let type_str = match dev.device_type.as_str() {
+            "phone" => "手机", "computer" => "电脑", _ => "未知",
+        };
+        let os_str = if dev.os.is_empty() { "未知" } else { dev.os.as_str() };
+        let joined = if dev.joined_unix > 0 { fmt_unix_ms(dev.joined_unix * 1000) } else { "未知".into() };
+        let mut l = vec![
+            Line::from(vec![Span::styled("用户名: ", Style::default().fg(Color::Cyan)),
+                Span::styled(dev.name.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                if is_self { Span::styled("  (本机)", Style::default().fg(Color::Yellow)) } else { Span::raw("") }]),
+            Line::from(format!("类型: {type_str}")),
+            Line::from(format!("系统: {os_str}")),
+            Line::from(format!("加入时间: {joined}")),
+            Line::from(vec![Span::styled("状态: ", Style::default().fg(Color::Cyan)),
+                Span::styled(status_label, Style::default().fg(color).add_modifier(Modifier::BOLD))]),
+        ];
+        if let Some(e) = ev {
+            l.push(Line::from(Span::styled(format!("上次事件: {}", fmt_unix_ms(e.unix_ms)), Style::default().fg(Color::DarkGray))));
+        } else {
+            l.push(Line::from(Span::styled("上次事件: 从未", Style::default().fg(Color::DarkGray))));
+        }
+        l.push(Line::from(""));
+        l.push(Line::from(Span::styled("Enter 请求选中设备响应", Style::default().fg(Color::Gray))));
+        l.push(Line::from(Span::styled("U 上传文件到该设备", Style::default().fg(Color::Yellow))));
+        l.push(Line::from(Span::styled("A 请求全体设备响应", Style::default().fg(Color::LightRed))));
+        l.push(Line::from(Span::styled("R 刷新设备列表", Style::default().fg(Color::Gray))));
+        l.push(Line::from(Span::styled("注意: 请求会暴露各设备连接状态", Style::default().fg(Color::DarkGray))));
+        l
+    } else {
+        vec![Line::from(Span::styled("（圈内暂无设备）", Style::default().fg(Color::DarkGray)))]
+    };
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), detail_inner);
+
+    if let Some(input) = &view.upload_input {
+        draw_upload_input(f, f.area(), input);
+    }
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
@@ -718,6 +1256,22 @@ fn draw(f: &mut Frame, app: &mut App) {
         Span::styled(format!(" 共 {} 条 ", app.items.len()), Style::default().fg(Color::DarkGray)),
     ]);
     f.render_widget(Paragraph::new(header), root[0]);
+
+    if let Some(view) = &app.topology {
+        draw_topology(f, root[1], view);
+        let footer = if view.upload.phase == "active" {
+            let pct = if view.upload.total > 0 { view.upload.sent * 100 / view.upload.total } else { 0 };
+            format!(" 上传中 {} : {}% ({}/{})  |  Shift+P 返回 ", view.upload.name, pct, fmt_bytes(view.upload.sent), fmt_bytes(view.upload.total))
+        } else if view.upload.phase == "error" {
+            format!(" 上传失败: {}  |  Shift+P 返回 ", view.upload.error)
+        } else if view.status.is_empty() {
+            " ↑↓←→ 选择 | a-z 直选 | Enter 请求选中 | U 上传文件 | A 请求全体 | R 刷新 | Shift+P 返回 ".to_string()
+        } else {
+            format!(" {}  |  U 上传 | A 请求全体 | R 刷新 | Shift+P 返回 ", view.status)
+        };
+        f.render_widget(Paragraph::new(footer).style(Style::default().fg(Color::Gray)), root[2]);
+        return;
+    }
 
     // Main body
     let cols = Layout::default()
@@ -825,7 +1379,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     let footer_text = if app.search_mode {
         " 搜索中: 直接输入关键字 | Enter 确认 | Esc 清除搜索 ".to_string()
     } else if app.status.is_empty() {
-        " ↑↓/jk 移动 | / 搜索 | Enter 重新复制 | p 配对圈子 | s 设置 | d 删除 | r 刷新 | q 退出 ".to_string()
+        " ↑↓/jk 移动 | / 搜索 | Enter 重新复制 | p 配对 | P 设备拓扑 | s 设置 | d 删除 | r 刷新 | q 退出 ".to_string()
     } else {
         format!(" {}  |  p 配对 | s 设置 | / 搜索 | q 退出 ", app.status)
     };
@@ -1000,4 +1554,37 @@ fn fmt_unix_ms(ms: u64) -> String {
         tm.tm_min,
         tm.tm_sec
     )
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    #[test]
+    fn paste_decodes_file_uris_and_plain_paths() {
+        let single = parse_pasted_paths("file:///home/u/a%20b.txt");
+        assert_eq!(single, vec!["/home/u/a b.txt".to_string()]);
+        let multi = parse_pasted_paths("file:///x/one.txt\nfile:///x/two.txt\n");
+        assert_eq!(multi, vec!["/x/one.txt".to_string(), "/x/two.txt".to_string()]);
+        let plain = parse_pasted_paths("/tmp/plain.bin");
+        assert_eq!(plain, vec!["/tmp/plain.bin".to_string()]);
+    }
+
+    #[test]
+    fn suggestions_list_matching_entries_dirs_first() {
+        let dir = std::env::temp_dir().join(format!("sy-up-test-{}", hex::encode(sy_proto::random_bytes::<6>().unwrap())));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("alpha.txt"), b"x").unwrap();
+        std::fs::write(dir.join("beta.txt"), b"x").unwrap();
+        let prefix = format!("{}/", dir.display());
+        let sugg = path_suggestions(&prefix);
+        assert!(sugg.iter().any(|s| s.ends_with("sub/")));
+        assert!(sugg.iter().any(|s| s.ends_with("alpha.txt")));
+        // dirs sort first
+        assert!(sugg[0].ends_with("sub/"));
+        // prefix filter
+        let filtered = path_suggestions(&format!("{}al", dir.display()));
+        assert!(filtered.iter().all(|s| s.ends_with("alpha.txt")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

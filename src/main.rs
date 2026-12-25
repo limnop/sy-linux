@@ -6,7 +6,9 @@ mod daemon;
 mod history;
 mod ipc;
 mod net;
+mod probe;
 mod tray;
+mod upload;
 mod tui;
 
 use anyhow::{Result, bail};
@@ -106,6 +108,7 @@ async fn register(addr: &str, raw_user: &str) -> Result<()> {
         device_id: hex::encode(device),
         device_name: dev_name,
         max_item_bytes: config::DEFAULT_MAX_ITEM,
+        direct_upload_max_bytes: config::DEFAULT_DIRECT_UPLOAD_MAX,
         sync_primary: false,
         history_max_items: config::DEFAULT_HISTORY_MAX_ITEMS,
         history_max_age_secs: config::DEFAULT_HISTORY_MAX_AGE_SECS,
@@ -146,6 +149,7 @@ async fn join(addr: &str, raw_user: &str) -> Result<()> {
         device_id: hex::encode(device),
         device_name: dev_name,
         max_item_bytes: config::DEFAULT_MAX_ITEM,
+        direct_upload_max_bytes: config::DEFAULT_DIRECT_UPLOAD_MAX,
         sync_primary: false,
         history_max_items: config::DEFAULT_HISTORY_MAX_ITEMS,
         history_max_age_secs: config::DEFAULT_HISTORY_MAX_AGE_SECS,

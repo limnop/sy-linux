@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const DEFAULT_MAX_ITEM: u64 = 20 * 1024 * 1024;
+pub const DEFAULT_DIRECT_UPLOAD_MAX: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_HISTORY_MAX_ITEMS: u64 = 500;
 pub const DEFAULT_HISTORY_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 pub const DEFAULT_HISTORY_MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -28,6 +29,9 @@ pub struct Config {
     /// Max size of the largest representation of one clipboard item.
     #[serde(default = "default_max_item")]
     pub max_item_bytes: u64,
+    /// Cap for targeted (direct) uploads; 0 = unlimited. Bypasses max_item_bytes.
+    #[serde(default = "default_direct_upload_max")]
+    pub direct_upload_max_bytes: u64,
     /// Also sync PRIMARY selection (select-to-copy). Off by default.
     #[serde(default)]
     pub sync_primary: bool,
@@ -44,6 +48,9 @@ pub struct Config {
 
 fn default_max_item() -> u64 {
     DEFAULT_MAX_ITEM
+}
+fn default_direct_upload_max() -> u64 {
+    DEFAULT_DIRECT_UPLOAD_MAX
 }
 fn default_history_max_items() -> u64 {
     DEFAULT_HISTORY_MAX_ITEMS
@@ -89,6 +96,10 @@ pub fn blobs_dir() -> PathBuf {
 
 pub fn files_dir() -> PathBuf {
     data_dir().join("files")
+}
+
+pub fn received_dir() -> PathBuf {
+    data_dir().join("received")
 }
 
 pub fn spool_dir() -> PathBuf {

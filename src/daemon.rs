@@ -9,8 +9,10 @@ use crate::config::{self, Config};
 use crate::history::{Direction, History};
 use crate::ipc::{self, IpcCmd};
 use crate::net;
+use crate::probe::{self, EventKind, ProbeState};
+use crate::upload::{self, SharedUpload};
 use crate::tray::{self, TrayHandle};
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use log::{info, warn};
 use std::collections::HashMap;
@@ -18,6 +20,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sy_proto::{CHUNK_SIZE, ClipMeta, Frame, Keys, Representation, StreamDecryptor, StreamEncryptor};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -26,6 +29,16 @@ use tokio_tungstenite::tungstenite::Message;
 const MAX_INFLIGHT: usize = 4;
 const MAX_REPS_PER_ITEM: usize = 32;
 
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Control messages from IPC to the session loop.
+enum CtrlMsg {
+    Frame(Frame),
+    Upload { target: [u8; 16], paths: Vec<PathBuf> },
+}
+
 pub async fn run() -> Result<()> {
     let mut cfg = Config::load()?;
     let mut keys = config::load_keys()?;
@@ -33,6 +46,9 @@ pub async fn run() -> Result<()> {
     cleanup_spool_dir(&spool_dir);
     let mut history = History::open_default()?;
     let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, None);
+    let mut probe_state = ProbeState::load();
+    let upload_state: SharedUpload = upload::new_shared();
+    let upload_cancel = Arc::new(AtomicBool::new(false));
 
     let ipc_listener = ipc::bind_listener()?;
     info!("ipc listening on {}", ipc::socket_path().display());
@@ -67,6 +83,9 @@ pub async fn run() -> Result<()> {
             &quit_notify,
             &mut active_id,
             &mut backoff,
+            &mut probe_state,
+            &upload_state,
+            &upload_cancel,
         )
         .await
         {
@@ -88,7 +107,7 @@ pub async fn run() -> Result<()> {
                 _ = quit_notify.notified() => break,
                 res = ipc_listener.accept() => {
                     if let Ok((mut stream, _)) = res {
-                        if handle_ipc(&mut stream, &mut cfg, &mut history, &cb, &mut active_id).await {
+                        if handle_ipc(&mut stream, &mut cfg, &mut history, &cb, &mut active_id, &mut probe_state, &upload_state, None).await {
                             backoff = 1;
                             break;
                         }
@@ -112,11 +131,31 @@ async fn handle_ipc(
     history: &mut History,
     cb: &clipboard::ClipboardHandle,
     active_id: &mut Option<String>,
+    probe_state: &mut ProbeState,
+    upload_state: &SharedUpload,
+    ctrl: Option<&tokio::sync::mpsc::UnboundedSender<CtrlMsg>>,
 ) -> bool {
     let mut need_reconnect = false;
-    let reply = match ipc::read_cmd(stream).await {
-        Ok(IpcCmd::Ping) => Ok(()),
-        Ok(IpcCmd::Reload) => match Config::load() {
+    let cmd = match ipc::read_cmd(stream).await {
+        Ok(c) => c,
+        Err(e) => {
+            ipc::write_reply(stream, Err(e)).await;
+            return false;
+        }
+    };
+    if matches!(cmd, IpcCmd::Devices) {
+        let json = serde_json::to_string(probe_state).map_err(anyhow::Error::from);
+        ipc::write_data_reply(stream, json).await;
+        return false;
+    }
+    if matches!(cmd, IpcCmd::UploadStatus) {
+        let json = serde_json::to_string(&*upload_state.lock().unwrap()).map_err(anyhow::Error::from);
+        ipc::write_data_reply(stream, json).await;
+        return false;
+    }
+    let reply: Result<()> = match cmd {
+        IpcCmd::Ping => Ok(()),
+        IpcCmd::Reload => match Config::load() {
             Ok(new_cfg) => {
                 if new_cfg.server != cfg.server
                     || new_cfg.username != cfg.username
@@ -132,17 +171,59 @@ async fn handle_ipc(
             }
             Err(e) => Err(e),
         },
-        Ok(IpcCmd::Recopy(id)) => match history.load_clip(&id) {
+        IpcCmd::Recopy(id) => match history.load_clip(&id) {
             Ok(Some(clip)) => {
                 *active_id = Some(id.clone());
                 cb.set(clip);
                 info!("re-copied history item {}", &id[..id.len().min(8)]);
                 Ok(())
             }
-            Ok(None) => Err(anyhow::anyhow!("history item not found")),
+            Ok(None) => Err(anyhow!("history item not found")),
             Err(e) => Err(e),
         },
-        Err(e) => Err(e),
+        IpcCmd::RefreshDevices => match ctrl {
+            Some(tx) => tx.send(CtrlMsg::Frame(Frame::DeviceListReq)).map_err(|_| anyhow!("控制通道已关闭")),
+            None => Err(anyhow!("未连接服务器")),
+        },
+        IpcCmd::Probe(target) => match ctrl {
+            Some(tx) => {
+                let target_bytes = match target {
+                    Some(h) => match hex::decode(&h).ok().and_then(|b| <[u8; 16]>::try_from(b).ok()) {
+                        Some(arr) => Some(arr),
+                        None => {
+                            ipc::write_reply(stream, Err(anyhow!("无效设备 ID"))).await;
+                            return false;
+                        }
+                    },
+                    None => None,
+                };
+                tx.send(CtrlMsg::Frame(Frame::ProbeReq { target: target_bytes })).map_err(|_| anyhow!("控制通道已关闭"))
+            }
+            None => {
+                if let Ok(dev) = cfg.device_id() {
+                    probe_state.record(&hex::encode(dev), EventKind::Request, now_ms(), false);
+                    probe_state.persist();
+                }
+                Err(anyhow!("未连接服务器"))
+            }
+        },
+        IpcCmd::Upload { target, paths } => match ctrl {
+            Some(tx) => {
+                if upload_state.lock().unwrap().phase == "active" {
+                    Err(anyhow!("已有上传进行中"))
+                } else {
+                    match hex::decode(&target).ok().and_then(|b| <[u8; 16]>::try_from(b).ok()) {
+                        Some(t) => {
+                            let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+                            tx.send(CtrlMsg::Upload { target: t, paths }).map_err(|_| anyhow!("控制通道已关闭"))
+                        }
+                        None => Err(anyhow!("无效设备 ID")),
+                    }
+                }
+            }
+            None => Err(anyhow!("未连接服务器")),
+        },
+        IpcCmd::Devices | IpcCmd::UploadStatus => unreachable!(),
     };
     ipc::write_reply(stream, reply).await;
     need_reconnect
@@ -177,6 +258,8 @@ struct Incoming {
     done_reps: Vec<Rep>,
     spool_dir: PathBuf,
     finished: bool,
+    /// Targeted upload: bypass auto-download size limit, save to received/.
+    direct: bool,
 }
 
 impl Drop for Incoming {
@@ -211,6 +294,7 @@ impl Incoming {
             done_reps: Vec::new(),
             spool_dir,
             finished: false,
+            direct: false,
         }
     }
 
@@ -314,8 +398,12 @@ async fn session(
     quit_notify: &tokio::sync::Notify,
     active_id: &mut Option<String>,
     backoff: &mut u64,
+    probe_state: &mut ProbeState,
+    upload_state: &SharedUpload,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<()> {
     let dev = cfg.device_id()?;
+    let dev_hex = hex::encode(dev);
     let (ws, _) = net::connect(&cfg.server, Some(cfg.cert_pin()?)).await?;
     let mut ws = ws;
     let nonce = net::hello(&mut ws, dev).await?;
@@ -329,6 +417,11 @@ async fn session(
     }
 
     let (mut sink, mut stream) = ws.split();
+    // Declare device metadata (marks this peer probe-capable) and fetch the roster.
+    sink.send(Message::binary(Frame::DeviceInfo { device_type: "computer".into(), os: probe::os_name() }.encode()?)).await?;
+    sink.send(Message::binary(Frame::DeviceListReq.encode()?)).await?;
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<CtrlMsg>();
+    let (payload_tx, mut payload_rx) = tokio::sync::mpsc::channel::<Frame>(8);
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     ping.tick().await;
     let mut prune_tick = tokio::time::interval(Duration::from_secs(600));
@@ -372,18 +465,35 @@ async fn session(
                         inflight.insert(id, Incoming::new(from, StreamDecryptor::new(&keys.enc_key, &id, prefix)?, spool_dir.clone()));
                         tray.start_download();
                     }
+                    Frame::DirectStart { id, from, prefix, .. } => {
+                        if inflight.len() >= MAX_INFLIGHT { inflight.clear(); }
+                        let mut inc = Incoming::new(from, StreamDecryptor::new(&keys.enc_key, &id, prefix)?, spool_dir.clone());
+                        inc.direct = true;
+                        inflight.insert(id, inc);
+                        tray.start_download();
+                    }
+                    Frame::DirectReject { reason, .. } => {
+                        cancel.store(true, Ordering::Relaxed);
+                        let mut st = upload_state.lock().unwrap();
+                        st.phase = "error".into();
+                        st.error = reason;
+                    }
                     Frame::ClipChunk { id, last, data } => {
                         let Some(inc) = inflight.get_mut(&id) else { continue };
                         let first = inc.meta.is_none();
-                        let result = inc.feed(&data, last, cfg.max_item_bytes);
+                        let direct = inc.direct;
+                        let limit = if direct {
+                            if cfg.direct_upload_max_bytes == 0 { u64::MAX } else { cfg.direct_upload_max_bytes }
+                        } else { cfg.max_item_bytes };
+                        let result = inc.feed(&data, last, limit);
                         if first {
-                            let cached = if result.is_ok() && !tray.is_paused() {
+                            let cached = if !direct && result.is_ok() && !tray.is_paused() {
                                 let meta = inc.meta.as_ref().unwrap();
                                 let rep = &meta.reps[0];
                                 history.reuse(&meta.digest, meta.reps.iter().map(|r| r.len).sum(),
                                     &rep.mime, rep.file_name.is_some(), meta.created_unix_ms)?
                             } else { None };
-                            let receive = result.is_ok() && cached.is_none() && !tray.is_paused();
+                            let receive = if direct { result.is_ok() } else { result.is_ok() && cached.is_none() && !tray.is_paused() };
                             if !last {
                                 sink.send(Message::binary(Frame::ClipDecision { id, receive }.encode()?)).await?;
                             }
@@ -402,17 +512,32 @@ async fn session(
                             Ok(true) => {
                                 let inc = inflight.remove(&id).unwrap();
                                 if inflight.is_empty() { tray.end_download(); }
+                                let direct = inc.direct;
                                 let (created_ms, from, source, mut clip) = inc.into_clip();
                                 let total = clip.total_bytes();
-                                match history.record(id, created_ms, Direction::Down, from, &source, &mut clip) {
-                                    Ok(item) => {
-                                        *active_id = Some(item.id);
-                                        let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
+                                if direct {
+                                    match history.persist_direct(&clip) {
+                                        Ok(paths) => {
+                                            let names: Vec<String> = paths.iter()
+                                                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                                                .collect();
+                                            info!("↓ 定向接收 {} 个文件 ({total} B): {}", paths.len(), names.join(", "));
+                                            let _ = std::process::Command::new("notify-send")
+                                                .arg("SyClip 收到文件").arg(names.join(", ")).spawn();
+                                        }
+                                        Err(e) => warn!("定向接收保存失败: {e:#}"),
                                     }
-                                    Err(e) => warn!("history record (down): {e:#}"),
+                                } else {
+                                    match history.record(id, created_ms, Direction::Down, from, &source, &mut clip) {
+                                        Ok(item) => {
+                                            *active_id = Some(item.id);
+                                            let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
+                                        }
+                                        Err(e) => warn!("history record (down): {e:#}"),
+                                    }
+                                    info!("↓ received {} rep(s), {total} bytes", clip.reps.len());
+                                    cb.set(clip);
                                 }
-                                info!("↓ received {} rep(s), {total} bytes", clip.reps.len());
-                                cb.set(clip);
                             }
                             Err(e) => {
                                 warn!("dropping incoming item: {e:#}");
@@ -425,7 +550,45 @@ async fn session(
                         inflight.remove(&id);
                         if inflight.is_empty() { tray.end_download(); }
                     }
+                    Frame::Ping => {
+                        sink.send(Message::binary(Frame::Pong.encode()?)).await?;
+                    }
+                    Frame::ProbeNotice { requester, .. } => {
+                        probe_state.apply_notice(&dev_hex, &hex::encode(requester), now_ms());
+                        probe_state.persist();
+                    }
+                    Frame::ProbeResult { results } => {
+                        probe_state.apply_result(&dev_hex, &results, now_ms());
+                        probe_state.persist();
+                    }
+                    Frame::DeviceListResp { devices } => {
+                        probe_state.set_roster(&devices);
+                        probe_state.persist();
+                    }
                     _ => {}
+                }
+            }
+            msg = ctrl_rx.recv() => {
+                match msg {
+                    Some(CtrlMsg::Frame(f)) => {
+                        sink.send(Message::binary(f.encode()?)).await?;
+                    }
+                    Some(CtrlMsg::Upload { target, paths }) => {
+                        let ptx = payload_tx.clone();
+                        let keys2 = keys.clone();
+                        let st = upload_state.clone();
+                        let cx = cancel.clone();
+                        let src = cfg.device_name.clone();
+                        tokio::spawn(async move {
+                            upload::stream_direct_upload(ptx, keys2, dev, target, paths, src, st, cx).await;
+                        });
+                    }
+                    None => {}
+                }
+            }
+            frame = payload_rx.recv() => {
+                if let Some(f) = frame {
+                    sink.send(Message::binary(f.encode()?)).await?;
                 }
             }
             _ = ping.tick() => {
@@ -440,7 +603,7 @@ async fn session(
             }
             res = ipc_listener.accept() => {
                 if let Ok((mut stream, _)) = res {
-                    if handle_ipc(&mut stream, cfg, history, cb, active_id).await {
+                    if handle_ipc(&mut stream, cfg, history, cb, active_id, probe_state, upload_state, Some(&ctrl_tx)).await {
                         *backoff = 1;
                         return Ok(());
                     }

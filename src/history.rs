@@ -56,6 +56,7 @@ pub struct History {
     conn: Connection,
     blobs_dir: PathBuf,
     files_dir: PathBuf,
+    received_dir: PathBuf,
 }
 
 impl History {
@@ -69,6 +70,8 @@ impl History {
         }
         std::fs::create_dir_all(blobs_dir)?;
         std::fs::create_dir_all(files_dir)?;
+        let received_dir = files_dir.parent().map(|p| p.join("received")).unwrap_or_else(|| files_dir.join("received"));
+        std::fs::create_dir_all(&received_dir)?;
         let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -98,7 +101,7 @@ impl History {
                 PRIMARY KEY (item_id, idx)
             );",
         )?;
-        Ok(Self { conn, blobs_dir: blobs_dir.to_path_buf(), files_dir: files_dir.to_path_buf() })
+        Ok(Self { conn, blobs_dir: blobs_dir.to_path_buf(), files_dir: files_dir.to_path_buf(), received_dir })
     }
 
     pub fn reuse(&self, digest: &str, size: u64, mime: &str, file: bool, time: u64) -> Result<Option<(HistoryItem, Clip)>> {
@@ -224,6 +227,20 @@ impl History {
             sha256: sha_hex,
             local_path: primary_local_path,
         })
+    }
+
+    /// Persist a targeted-upload clip's file reps into `received/`, keeping
+    /// original names (different-content conflicts get `-2`/`-3`). No DB row and
+    /// no payload hashing, so very large streamed files stay cheap.
+    pub fn persist_direct(&self, clip: &Clip) -> Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for rep in &clip.reps {
+            let Some(name) = rep.file_name.as_deref() else { continue };
+            let dest = unique_named_file_path(&self.received_dir, name, &rep.payload, rep.len)?;
+            persist_payload(&rep.payload, &dest)?;
+            out.push(dest);
+        }
+        Ok(out)
     }
 
     pub fn list(&self, limit: usize) -> Result<Vec<HistoryItem>> {
