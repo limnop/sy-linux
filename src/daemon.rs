@@ -14,6 +14,7 @@
 use crate::clip::{Clip, INLINE_THRESHOLD, Payload, Rep, new_spool_path};
 use crate::clipboard;
 use crate::config::{self, Config};
+use crate::federated::{self, CHANNEL_QUEUE_CAP, FEDERATED_THRESHOLD, RelayPool};
 use crate::history::{Direction, History};
 use crate::ipc::{self, IpcCmd};
 use crate::net;
@@ -26,6 +27,7 @@ use log::{info, warn};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +48,8 @@ pub(crate) enum CtrlMsg {
     Frame(Frame),
     Upload { target: [u8; 16], paths: Vec<PathBuf> },
     UploadDone { id: [u8; 16], created_ms: u64, target: [u8; 16], paths: Vec<PathBuf> },
+    UploadFailed,
+    ClipSendDone { id: [u8; 16], created_ms: u64, clip: Clip, ok: bool },
 }
 
 pub async fn run() -> Result<()> {
@@ -170,6 +174,8 @@ async fn handle_ipc(
                     || new_cfg.username != cfg.username
                     || new_cfg.device_id != cfg.device_id
                     || new_cfg.cert_sha256 != cfg.cert_sha256
+                    || new_cfg.federated != cfg.federated
+                    || new_cfg.extra_relays != cfg.extra_relays
                 {
                     need_reconnect = true;
                 }
@@ -264,6 +270,27 @@ fn discard_spool(clip: &Clip, spool_dir: &PathBuf) {
     }
 }
 
+enum OooStorage {
+    Mem(Vec<u8>),
+    File(PathBuf, File),
+}
+
+struct OooRepTarget {
+    start: u64,
+    len: u64,
+    mime: String,
+    file_name: Option<String>,
+    storage: OooStorage,
+}
+
+struct OooState {
+    total_bytes: u64,
+    total_chunks: usize,
+    received: Vec<u8>,
+    received_count: usize,
+    targets: Vec<OooRepTarget>,
+}
+
 struct Incoming {
     from: [u8; 16],
     dec: StreamDecryptor,
@@ -273,6 +300,7 @@ struct Incoming {
     cur_mem: Vec<u8>,
     cur_file: Option<(PathBuf, File)>,
     done_reps: Vec<Rep>,
+    ooo: Option<OooState>,
     spool_dir: PathBuf,
     finished: bool,
     /// Targeted upload: bypass auto-download size limit, save to received/.
@@ -287,6 +315,14 @@ impl Drop for Incoming {
         if let Some((p, f)) = self.cur_file.take() {
             drop(f);
             let _ = std::fs::remove_file(p);
+        }
+        if let Some(ooo) = self.ooo.take() {
+            for t in ooo.targets {
+                if let OooStorage::File(p, f) = t.storage {
+                    drop(f);
+                    let _ = std::fs::remove_file(p);
+                }
+            }
         }
         for r in &self.done_reps {
             if let Payload::File(p) = &r.payload {
@@ -309,10 +345,116 @@ impl Incoming {
             cur_mem: Vec::new(),
             cur_file: None,
             done_reps: Vec::new(),
+            ooo: None,
             spool_dir,
             finished: false,
             direct: false,
         }
+    }
+
+    /// Out-of-order indexed chunk handler (`seq >= 1`). Uses a compact bitset
+    /// for deduplication and `FileExt::write_all_at` for constant-memory random
+    /// offset disk writes.
+    fn feed_seq(&mut self, seq: u32, data: &[u8], last: bool) -> Result<bool> {
+        let Some(meta) = self.meta.as_ref() else {
+            bail!("received ClipChunkSeq before metadata");
+        };
+        if self.ooo.is_none() {
+            // Initialize per-rep random-access targets on first out-of-order chunk.
+            self.done_reps.clear();
+            let mut targets = Vec::with_capacity(meta.reps.len());
+            let mut offset = 0u64;
+            for r in &meta.reps {
+                let storage = if r.len > INLINE_THRESHOLD {
+                    let p = new_spool_path(&self.spool_dir, "dl")?;
+                    let f = File::create(&p)?;
+                    f.set_len(r.len)?;
+                    OooStorage::File(p, f)
+                } else {
+                    OooStorage::Mem(vec![0u8; r.len as usize])
+                };
+                targets.push(OooRepTarget {
+                    start: offset,
+                    len: r.len,
+                    mime: r.mime.clone(),
+                    file_name: r.file_name.clone(),
+                    storage,
+                });
+                offset = offset.checked_add(r.len).ok_or_else(|| anyhow!("item size overflow"))?;
+            }
+            let total_chunks = if offset == 0 { 0 } else { offset.div_ceil(CHUNK_SIZE as u64) as usize };
+            self.ooo = Some(OooState {
+                total_bytes: offset,
+                total_chunks,
+                received: vec![0u8; total_chunks.div_ceil(8)],
+                received_count: 0,
+                targets,
+            });
+        }
+        let ooo = self.ooo.as_mut().unwrap();
+        if seq == 0 || (seq as usize) > ooo.total_chunks {
+            bail!("chunk seq {seq} out of range 1..={}", ooo.total_chunks);
+        }
+        let idx = (seq - 1) as usize;
+        if (ooo.received[idx / 8] & (1u8 << (idx % 8))) != 0 {
+            return Ok(false); // duplicate chunk, ignore
+        }
+        let expected_last = (seq as usize) == ooo.total_chunks;
+        if last != expected_last {
+            bail!("chunk seq {seq} unexpected last={last} (expected {expected_last})");
+        }
+        let pt = self.dec.open_at(seq, data, last)?;
+        let chunk_start = (idx as u64) * (CHUNK_SIZE as u64);
+        let expected_len = (ooo.total_bytes - chunk_start).min(CHUNK_SIZE as u64) as usize;
+        if pt.len() != expected_len {
+            bail!("chunk seq {seq} length {} != expected {expected_len}", pt.len());
+        }
+        let chunk_end = chunk_start + pt.len() as u64;
+        for t in &mut ooo.targets {
+            let rep_end = t.start + t.len;
+            if rep_end <= chunk_start || t.start >= chunk_end {
+                continue;
+            }
+            let write_start = chunk_start.max(t.start);
+            let write_end = chunk_end.min(rep_end);
+            let src_off = (write_start - chunk_start) as usize;
+            let dst_off = write_start - t.start;
+            let len = (write_end - write_start) as usize;
+            let slice = &pt[src_off..src_off + len];
+            match &mut t.storage {
+                OooStorage::Mem(buf) => {
+                    let d = dst_off as usize;
+                    buf[d..d + len].copy_from_slice(slice);
+                }
+                OooStorage::File(_, file) => {
+                    file.write_all_at(slice, dst_off)?;
+                }
+            }
+        }
+        ooo.received[idx / 8] |= 1u8 << (idx % 8);
+        ooo.received_count += 1;
+
+        if ooo.received_count == ooo.total_chunks {
+            let ooo = self.ooo.take().unwrap();
+            self.done_reps.clear();
+            for t in ooo.targets {
+                let payload = match t.storage {
+                    OooStorage::Mem(buf) => Payload::Mem(Arc::new(buf)),
+                    OooStorage::File(p, f) => {
+                        drop(f);
+                        Payload::File(p)
+                    }
+                };
+                self.done_reps.push(Rep {
+                    mime: t.mime,
+                    len: t.len,
+                    file_name: t.file_name,
+                    payload,
+                });
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn advance_empty_reps(&mut self) {
@@ -437,10 +579,17 @@ async fn session(
     // Declare device metadata (marks this peer probe-capable) and fetch the roster.
     sink.send(Message::binary(Frame::DeviceInfo { device_type: "computer".into(), os: probe::os_name() }.encode()?)).await?;
     sink.send(Message::binary(Frame::DeviceListReq.encode()?)).await?;
+    if cfg.federated || !cfg.extra_relays.is_empty() {
+        sink.send(Message::binary(Frame::ClusterRelaysReq.encode()?)).await?;
+    }
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<CtrlMsg>();
-    let (payload_tx, mut payload_rx) = tokio::sync::mpsc::channel::<Frame>(8);
+    let (payload_tx, mut payload_rx) = tokio::sync::mpsc::channel::<Frame>(CHANNEL_QUEUE_CAP);
+    let (relay_in_tx, mut relay_in_rx) = tokio::sync::mpsc::channel::<Frame>(64);
+    let mut relay_pool = RelayPool::new(relay_in_tx);
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     ping.tick().await;
+    let mut ticket_tick = tokio::time::interval(Duration::from_secs(4 * 3600));
+    ticket_tick.tick().await;
     let mut prune_tick = tokio::time::interval(Duration::from_secs(600));
     prune_tick.tick().await;
     let mut inflight: HashMap<[u8; 16], Incoming> = HashMap::new();
@@ -456,6 +605,20 @@ async fn session(
                 }
                 let id: [u8; 16] = sy_proto::random_bytes()?;
                 let created_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+                let total = clip.total_bytes();
+                let active_relays = relay_pool.active_senders();
+                if total > FEDERATED_THRESHOLD && !active_relays.is_empty() {
+                    tray.start_upload();
+                    let ptx = payload_tx.clone();
+                    let ctx = ctrl_tx.clone();
+                    let keys2 = keys.clone();
+                    let src = cfg.device_name.clone();
+                    tokio::spawn(async move {
+                        let ok = send_clip_federated(ptx, active_relays, &keys2, dev, id, created_ms, &src, &clip).await.is_ok();
+                        let _ = ctx.send(CtrlMsg::ClipSendDone { id, created_ms, clip, ok });
+                    });
+                    continue;
+                }
                 tray.start_upload();
                 let send_res = send_clip_streaming(&mut sink, keys, dev, id, created_ms, &cfg.device_name, &clip).await;
                 tray.end_upload();
@@ -463,7 +626,7 @@ async fn session(
                     discard_spool(&clip, spool_dir);
                     return Err(e);
                 }
-                let total = clip.total_bytes();
+                let _ = sink.send(Message::binary(Frame::TransferDone { id, peer: dev, stage: 0 }.encode()?)).await;
                 match history.record(id, created_ms, Direction::Up, dev, &cfg.device_name, &mut clip) {
                     Ok(item) => {
                         *active_id = Some(item.id);
@@ -494,6 +657,17 @@ async fn session(
                         let mut st = upload_state.lock().unwrap();
                         st.phase = "error".into();
                         st.error = reason;
+                    }
+                    Frame::ClusterRelays { mut relays, ticket, expires_unix } => {
+                        if cfg.federated || !cfg.extra_relays.is_empty() {
+                            relays.extend(cfg.extra_relays.clone());
+                            relay_pool.configure(&cfg.server, relays, cfg.username.clone(), dev, ticket, expires_unix);
+                        }
+                    }
+                    Frame::ClipChunkSeq { id, seq, last, data } => {
+                        if handle_chunk_seq(id, seq, last, &data, &mut inflight, history, cb, tray, cfg, active_id) {
+                            let _ = sink.send(Message::binary(Frame::TransferDone { id, peer: dev, stage: 1 }.encode()?)).await;
+                        }
                     }
                     Frame::ClipChunk { id, last, data } => {
                         let Some(inc) = inflight.get_mut(&id) else { continue };
@@ -529,31 +703,8 @@ async fn session(
                             Ok(true) => {
                                 let inc = inflight.remove(&id).unwrap();
                                 if inflight.is_empty() { tray.end_download(); }
-                                let direct = inc.direct;
-                                let (created_ms, from, source, mut clip) = inc.into_clip();
-                                let total = clip.total_bytes();
-                                if direct {
-                                    match history.record_direct(id, created_ms, Direction::Down, from, &source, &source, &mut clip) {
-                                        Ok(item) => {
-                                            *active_id = Some(item.id);
-                                            let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
-                                            info!("↓ 定向接收 ({total} B): {}", item.preview);
-                                            let _ = std::process::Command::new("notify-send")
-                                                .arg("SyClip 收到文件").arg(&item.preview).spawn();
-                                        }
-                                        Err(e) => warn!("定向接收保存失败: {e:#}"),
-                                    }
-                                } else {
-                                    match history.record(id, created_ms, Direction::Down, from, &source, &mut clip) {
-                                        Ok(item) => {
-                                            *active_id = Some(item.id);
-                                            let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
-                                        }
-                                        Err(e) => warn!("history record (down): {e:#}"),
-                                    }
-                                    info!("↓ received {} rep(s), {total} bytes", clip.reps.len());
-                                    cb.set(clip);
-                                }
+                                finish_incoming(id, inc, history, cb, cfg, active_id);
+                                let _ = sink.send(Message::binary(Frame::TransferDone { id, peer: dev, stage: 1 }.encode()?)).await;
                             }
                             Err(e) => {
                                 warn!("dropping incoming item: {e:#}");
@@ -579,7 +730,22 @@ async fn session(
                     }
                     Frame::DeviceListResp { devices } => {
                         probe_state.set_roster(&devices);
+                        probe_state.active_relays = relay_pool.active_count();
                         probe_state.persist();
+                    }
+                    _ => {}
+                }
+            }
+            relay_frame = relay_in_rx.recv() => {
+                match relay_frame {
+                    Some(Frame::ClipChunkSeq { id, seq, last, data }) => {
+                        if handle_chunk_seq(id, seq, last, &data, &mut inflight, history, cb, tray, cfg, active_id) {
+                            let _ = sink.send(Message::binary(Frame::TransferDone { id, peer: dev, stage: 1 }.encode()?)).await;
+                        }
+                    }
+                    Some(Frame::ClipAbort { id }) => {
+                        inflight.remove(&id);
+                        if inflight.is_empty() { tray.end_download(); }
                     }
                     _ => {}
                 }
@@ -590,17 +756,21 @@ async fn session(
                         sink.send(Message::binary(f.encode()?)).await?;
                     }
                     Some(CtrlMsg::Upload { target, paths }) => {
+                        tray.start_upload();
                         let ptx = payload_tx.clone();
+                        let rtxs = relay_pool.active_senders();
                         let ctx = ctrl_tx.clone();
                         let keys2 = keys.clone();
                         let st = upload_state.clone();
                         let cx = cancel.clone();
                         let src = cfg.device_name.clone();
                         tokio::spawn(async move {
-                            upload::stream_direct_upload(ptx, ctx, keys2, dev, target, paths, src, st, cx).await;
+                            upload::stream_direct_upload(ptx, rtxs, ctx, keys2, dev, target, paths, src, st, cx).await;
                         });
                     }
                     Some(CtrlMsg::UploadDone { id, created_ms, target, paths }) => {
+                        tray.end_upload();
+                        let _ = sink.send(Message::binary(Frame::TransferDone { id, peer: dev, stage: 0 }.encode()?)).await;
                         let peer = probe_state.devices.iter()
                             .find(|d| d.device_id == hex::encode(target))
                             .map(|d| d.name.clone())
@@ -625,6 +795,27 @@ async fn session(
                             Err(e) => warn!("定向上传历史记录失败: {e:#}"),
                         }
                     }
+                    Some(CtrlMsg::UploadFailed) => {
+                        tray.end_upload();
+                    }
+                    Some(CtrlMsg::ClipSendDone { id, created_ms, mut clip, ok }) => {
+                        tray.end_upload();
+                        if ok {
+                            let _ = sink.send(Message::binary(Frame::TransferDone { id, peer: dev, stage: 0 }.encode()?)).await;
+                            let total = clip.total_bytes();
+                            match history.record(id, created_ms, Direction::Up, dev, &cfg.device_name, &mut clip) {
+                                Ok(item) => {
+                                    *active_id = Some(item.id);
+                                    let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
+                                }
+                                Err(e) => warn!("history record (up): {e:#}"),
+                            }
+                            info!("↑ sent (federated) {} rep(s), {total} bytes", clip.reps.len());
+                        } else {
+                            discard_spool(&clip, spool_dir);
+                            warn!("federated clip send failed");
+                        }
+                    }
                     None => {}
                 }
             }
@@ -636,6 +827,9 @@ async fn session(
             _ = ping.tick() => {
                 sink.send(Message::binary(Frame::Ping.encode()?)).await?;
             }
+            _ = ticket_tick.tick(), if cfg.federated || !cfg.extra_relays.is_empty() => {
+                sink.send(Message::binary(Frame::ClusterRelaysReq.encode()?)).await?;
+            }
             _ = prune_tick.tick() => {
                 if let Ok(n) = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref()) {
                     if n > 0 {
@@ -645,6 +839,7 @@ async fn session(
             }
             res = ipc_listener.accept() => {
                 if let Ok((mut stream, _)) = res {
+                    probe_state.active_relays = relay_pool.active_count();
                     if handle_ipc(&mut stream, cfg, history, cb, active_id, probe_state, upload_state, Some(&ctrl_tx)).await {
                         *backoff = 1;
                         return Ok(());
@@ -653,6 +848,156 @@ async fn session(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_chunk_seq(
+    id: [u8; 16],
+    seq: u32,
+    last: bool,
+    data: &[u8],
+    inflight: &mut HashMap<[u8; 16], Incoming>,
+    history: &mut History,
+    cb: &clipboard::ClipboardHandle,
+    tray: &TrayHandle,
+    cfg: &Config,
+    active_id: &mut Option<String>,
+) -> bool {
+    let Some(inc) = inflight.get_mut(&id) else { return false };
+    match inc.feed_seq(seq, data, last) {
+        Ok(false) => false,
+        Ok(true) => {
+            let inc = inflight.remove(&id).unwrap();
+            if inflight.is_empty() { tray.end_download(); }
+            finish_incoming(id, inc, history, cb, cfg, active_id);
+            true
+        }
+        Err(e) => {
+            warn!("dropping incoming federated item: {e:#}");
+            inflight.remove(&id);
+            if inflight.is_empty() { tray.end_download(); }
+            false
+        }
+    }
+}
+
+fn finish_incoming(
+    id: [u8; 16],
+    inc: Incoming,
+    history: &mut History,
+    cb: &clipboard::ClipboardHandle,
+    cfg: &Config,
+    active_id: &mut Option<String>,
+) {
+    let direct = inc.direct;
+    let (created_ms, from, source, mut clip) = inc.into_clip();
+    let total = clip.total_bytes();
+    if direct {
+        match history.record_direct(id, created_ms, Direction::Down, from, &source, &source, &mut clip) {
+            Ok(item) => {
+                *active_id = Some(item.id);
+                let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
+                info!("↓ 定向接收 ({total} B): {}", item.preview);
+                let _ = std::process::Command::new("notify-send")
+                    .arg("SyClip 收到文件").arg(&item.preview).spawn();
+            }
+            Err(e) => warn!("定向接收保存失败: {e:#}"),
+        }
+    } else {
+        match history.record(id, created_ms, Direction::Down, from, &source, &mut clip) {
+            Ok(item) => {
+                *active_id = Some(item.id);
+                let _ = history.prune(cfg.history_max_items, cfg.history_max_age_secs, cfg.history_max_bytes, active_id.as_deref());
+            }
+            Err(e) => warn!("history record (down): {e:#}"),
+        }
+        info!("↓ received {} rep(s), {total} bytes", clip.reps.len());
+        cb.set(clip);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_clip_federated(
+    core: tokio::sync::mpsc::Sender<Frame>,
+    mut relays: Vec<tokio::sync::mpsc::Sender<Frame>>,
+    keys: &Keys,
+    dev: [u8; 16],
+    id: [u8; 16],
+    created_unix_ms: u64,
+    source: &str,
+    clip: &Clip,
+) -> Result<()> {
+    let (mut enc, prefix) = StreamEncryptor::new(&keys.enc_key, &id)?;
+    let meta = ClipMeta {
+        created_unix_ms,
+        reps: clip
+            .reps
+            .iter()
+            .map(|r| Representation { mime: r.mime.clone(), len: r.len, file_name: r.file_name.clone() })
+            .collect(),
+        source: source.to_string(),
+        digest: clip.transfer_digest()?,
+        primary_digest: if clip.reps.len() > 1 {
+            let primary = clip.reps.iter().find(|r| r.file_name.is_some())
+                .or_else(|| clip.reps.iter().find(|r| r.mime.starts_with("image/")))
+                .or_else(|| clip.reps.iter().find(|r| !r.mime.starts_with("text/")));
+            if let Some(rep) = primary {
+                let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+                rep.payload.sha256_update(&mut hash)?;
+                hex::encode(sha2::Digest::finalize(hash))
+            } else { String::new() }
+        } else { String::new() },
+    };
+    let mut remaining: u64 = clip.reps.iter().map(|r| r.len).sum();
+    core.send(Frame::ClipStart { id, from: dev, prefix }).await.map_err(|_| anyhow!("core channel closed"))?;
+    let meta_last = remaining == 0;
+    let (_, meta_ct) = enc.seal_indexed(&meta.encode()?, meta_last)?;
+    core.send(Frame::ClipChunk { id, last: meta_last, data: meta_ct }).await.map_err(|_| anyhow!("core channel closed"))?;
+
+    let mut live_relays = Vec::with_capacity(relays.len());
+    for r in relays.drain(..) {
+        if r.send(Frame::RelayRoute { id, target: None }).await.is_ok() {
+            live_relays.push(r);
+        }
+    }
+    relays = live_relays;
+    let mut rr_hint = 0usize;
+
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    for rep in &clip.reps {
+        if rep.len == 0 {
+            continue;
+        }
+        let mut reader = match rep.payload.open_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = core.try_send(Frame::ClipAbort { id });
+                for r in &relays { let _ = r.try_send(Frame::ClipAbort { id }); }
+                return Err(e);
+            }
+        };
+        let mut rep_left = rep.len;
+        while rep_left > 0 {
+            let want = (rep_left as usize).min(CHUNK_SIZE);
+            let mut filled = 0;
+            while filled < want {
+                let n = reader.read(&mut buf[filled..want])?;
+                if n == 0 {
+                    let _ = core.try_send(Frame::ClipAbort { id });
+                    for r in &relays { let _ = r.try_send(Frame::ClipAbort { id }); }
+                    bail!("source payload shorter than announced");
+                }
+                filled += n;
+            }
+            rep_left -= filled as u64;
+            remaining -= filled as u64;
+            let last = remaining == 0;
+            let (seq, ct) = enc.seal_indexed(&buf[..filled], last)?;
+            let f = Frame::ClipChunkSeq { id, seq, last, data: ct };
+            federated::dispatch_chunk(&core, &mut relays, &mut rr_hint, f).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn send_clip_streaming<S, E>(
@@ -909,6 +1254,77 @@ mod tests {
         assert!(lp.exists());
         assert_eq!(lp.file_name().unwrap().to_string_lossy(), "big.bin");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn out_of_order_and_duplicate_chunks_pwrite_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("sy-ooo-{}", hex::encode(sy_proto::random_bytes::<6>().unwrap())));
+        let spool = dir.join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        let big: Vec<u8> = (0..(CHUNK_SIZE * 5 + 1234)).map(|i| (i % 241) as u8).collect();
+        let tail = b"tail-html-content".to_vec();
+        let clip = Clip {
+            reps: vec![
+                Rep {
+                    mime: "application/octet-stream".into(),
+                    len: big.len() as u64,
+                    file_name: Some("photo.jpg".into()),
+                    payload: Payload::Mem(Arc::new(big.clone())),
+                },
+                Rep {
+                    mime: "text/html".into(),
+                    len: tail.len() as u64,
+                    file_name: None,
+                    payload: Payload::Mem(Arc::new(tail.clone())),
+                },
+            ],
+        };
+        let keys = test_keys();
+        let id = [0xC3u8; 16];
+        let (mut enc, prefix) = StreamEncryptor::new(&keys.enc_key, &id).unwrap();
+        let meta = ClipMeta {
+            created_unix_ms: 42,
+            reps: clip.reps.iter().map(|r| Representation {
+                mime: r.mime.clone(), len: r.len, file_name: r.file_name.clone(),
+            }).collect(),
+            source: "phone".into(),
+            digest: String::new(),
+            primary_digest: String::new(),
+        };
+        let (_, meta_ct) = enc.seal_indexed(&meta.encode().unwrap(), false).unwrap();
+
+        let mut combined = big.clone();
+        combined.extend_from_slice(&tail);
+        let chunks: Vec<&[u8]> = combined.chunks(CHUNK_SIZE).collect();
+        let total = chunks.len();
+        let mut seq_frames = Vec::new();
+        for (i, c) in chunks.iter().enumerate() {
+            let last = i + 1 == total;
+            let (seq, ct) = enc.seal_indexed(c, last).unwrap();
+            seq_frames.push((seq, last, ct));
+        }
+
+        let mut inc = Incoming::new([5u8; 16], StreamDecryptor::new(&keys.enc_key, &id, prefix).unwrap(), spool.clone());
+        assert!(!inc.feed(&meta_ct, false, 10 * 1024 * 1024).unwrap());
+
+        // Deliver chunks in reverse order + duplicate the last chunk.
+        let mut done = false;
+        let (last_seq, last_flag, ref last_ct) = seq_frames[total - 1];
+        assert!(!inc.feed_seq(last_seq, last_ct, last_flag).unwrap());
+        assert!(!inc.feed_seq(last_seq, last_ct, last_flag).unwrap()); // duplicate ignored
+        for &(seq, last, ref ct) in seq_frames[..total - 1].iter().rev() {
+            done = inc.feed_seq(seq, ct, last).unwrap();
+        }
+        assert!(done);
+        let (_, _, _, out) = inc.into_clip();
+        assert_eq!(out.reps.len(), 2);
+        let mut got_big = Vec::new();
+        out.reps[0].payload.open_reader().unwrap().read_to_end(&mut got_big).unwrap();
+        assert_eq!(got_big, big);
+        let mut got_tail = Vec::new();
+        out.reps[1].payload.open_reader().unwrap().read_to_end(&mut got_tail).unwrap();
+        assert_eq!(got_tail, tail);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

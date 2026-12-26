@@ -42,6 +42,9 @@ pub struct ProbeState {
     pub devices: Vec<DeviceInfo>,
     /// device_id hex -> latest known event.
     pub events: HashMap<String, ProbeEvent>,
+    /// Number of currently connected auxiliary data relays in federated mode.
+    #[serde(default)]
+    pub active_relays: usize,
 }
 
 pub fn state_path() -> PathBuf {

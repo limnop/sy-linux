@@ -3,6 +3,7 @@ mod clip;
 mod clipboard;
 mod config;
 mod daemon;
+mod federated;
 mod history;
 mod ipc;
 mod net;
@@ -113,6 +114,8 @@ async fn register(addr: &str, raw_user: &str) -> Result<()> {
         history_max_items: config::DEFAULT_HISTORY_MAX_ITEMS,
         history_max_age_secs: config::DEFAULT_HISTORY_MAX_AGE_SECS,
         history_max_bytes: config::DEFAULT_HISTORY_MAX_BYTES,
+        federated: false,
+        extra_relays: Vec::new(),
     };
     cfg.save()?;
     println!("\nRegistered new sync circle: {username}");
@@ -154,6 +157,8 @@ async fn join(addr: &str, raw_user: &str) -> Result<()> {
         history_max_items: config::DEFAULT_HISTORY_MAX_ITEMS,
         history_max_age_secs: config::DEFAULT_HISTORY_MAX_AGE_SECS,
         history_max_bytes: config::DEFAULT_HISTORY_MAX_BYTES,
+        federated: false,
+        extra_relays: Vec::new(),
     };
     cfg.save()?;
     println!("Joined circle '{username}'. Config: {}", config::config_dir().join("config.toml").display());

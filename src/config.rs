@@ -44,6 +44,12 @@ pub struct Config {
     /// Max total payload bytes kept in local history (0 = unlimited).
     #[serde(default = "default_history_max_bytes")]
     pub history_max_bytes: u64,
+    /// Enable federated relay cluster mode (multi-path chunking for >256 KiB items).
+    #[serde(default)]
+    pub federated: bool,
+    /// Optional user-configured auxiliary relays merged with core-advertised relays.
+    #[serde(default)]
+    pub extra_relays: Vec<sy_proto::RelayEndpoint>,
 }
 
 fn default_max_item() -> u64 {

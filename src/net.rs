@@ -115,6 +115,30 @@ pub async fn auth(ws: &mut Ws, device_token: &[u8; 32], nonce: &[u8; 32], device
     }
 }
 
+pub async fn relay_login(
+    ws: &mut Ws,
+    username: &str,
+    device: [u8; 16],
+    ticket: Vec<u8>,
+    expires_unix: u64,
+) -> Result<()> {
+    send(
+        ws,
+        &Frame::RelayLogin {
+            username: username.to_string(),
+            device_id: device,
+            ticket,
+            expires_unix,
+        },
+    )
+    .await?;
+    match recv(ws).await? {
+        Frame::AuthOk => Ok(()),
+        Frame::AuthFail { reason } => bail!("relay login failed: {reason}"),
+        _ => bail!("unexpected frame during relay login"),
+    }
+}
+
 pub async fn register(ws: &mut Ws, username: &str, device_name: &str) -> Result<([u8; 32], [u8; 32], String, String)> {
     send(
         ws,

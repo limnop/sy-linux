@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sy_proto::{CHUNK_SIZE, ClipMeta, Frame, Keys, Representation, StreamEncryptor};
 use tokio::sync::mpsc;
 use crate::daemon::CtrlMsg;
+use crate::federated::{self, FEDERATED_THRESHOLD};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct UploadState {
@@ -46,8 +47,10 @@ fn set_err(state: &SharedUpload, msg: String) {
 
 /// Stream `paths` to `target` as one targeted transfer. Updates `state` progress;
 /// aborts early if `cancel` is set (e.g. server reported the target offline).
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_direct_upload(
     payload: mpsc::Sender<Frame>,
+    mut relays: Vec<mpsc::Sender<Frame>>,
     ctrl: mpsc::UnboundedSender<CtrlMsg>,
     keys: Keys,
     dev: [u8; 16],
@@ -57,13 +60,18 @@ pub async fn stream_direct_upload(
     state: SharedUpload,
     cancel: Arc<AtomicBool>,
 ) {
-    match run(&payload, &keys, dev, target, &paths, &source, &state, &cancel).await {
+    match run(&payload, &mut relays, &keys, dev, target, &paths, &source, &state, &cancel).await {
         Ok((id, created_ms)) => {
             let _ = ctrl.send(CtrlMsg::UploadDone { id, created_ms, target, paths });
         }
         Err(e) => {
+            let id = current_id(&state);
             set_err(&state, format!("{e:#}"));
-            let _ = payload.try_send(Frame::ClipAbort { id: current_id(&state) });
+            let _ = payload.try_send(Frame::ClipAbort { id });
+            for r in &relays {
+                let _ = r.try_send(Frame::ClipAbort { id });
+            }
+            let _ = ctrl.send(CtrlMsg::UploadFailed);
         }
     }
 }
@@ -72,8 +80,10 @@ fn current_id(state: &SharedUpload) -> [u8; 16] {
     state.lock().unwrap().id
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     payload: &mpsc::Sender<Frame>,
+    relays: &mut Vec<mpsc::Sender<Frame>>,
     keys: &Keys,
     dev: [u8; 16],
     target: [u8; 16],
@@ -132,9 +142,22 @@ async fn run(
     };
     let mut remaining = total;
     let meta_last = remaining == 0;
-    let meta_ct = enc.seal(&meta.encode()?, meta_last)?;
+    let (_, meta_ct) = enc.seal_indexed(&meta.encode()?, meta_last)?;
     payload.send(Frame::ClipChunk { id, last: meta_last, data: meta_ct }).await
         .map_err(|_| anyhow::anyhow!("发送通道已关闭"))?;
+
+    let use_federated = total > FEDERATED_THRESHOLD && !relays.is_empty();
+    if use_federated {
+        let mut live = Vec::with_capacity(relays.len());
+        for r in relays.drain(..) {
+            if r.send(Frame::RelayRoute { id, target: Some(target) }).await.is_ok() {
+                live.push(r);
+            }
+        }
+        *relays = live;
+    }
+    let multi = use_federated && !relays.is_empty();
+    let mut rr_hint = 0usize;
 
     let mut buf = vec![0u8; CHUNK_SIZE];
     for (path, _, len) in &reps {
@@ -154,9 +177,14 @@ async fn run(
             left -= filled as u64;
             remaining -= filled as u64;
             let last = remaining == 0;
-            let ct = enc.seal(&buf[..filled], last)?;
-            payload.send(Frame::ClipChunk { id, last, data: ct }).await
-                .map_err(|_| anyhow::anyhow!("发送通道已关闭"))?;
+            let (seq, ct) = enc.seal_indexed(&buf[..filled], last)?;
+            if multi {
+                let f = Frame::ClipChunkSeq { id, seq, last, data: ct };
+                federated::dispatch_chunk(payload, relays, &mut rr_hint, f).await?;
+            } else {
+                payload.send(Frame::ClipChunk { id, last, data: ct }).await
+                    .map_err(|_| anyhow::anyhow!("发送通道已关闭"))?;
+            }
             let mut s = state.lock().unwrap();
             s.sent += filled as u64;
         }

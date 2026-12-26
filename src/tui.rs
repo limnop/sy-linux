@@ -42,13 +42,29 @@ struct ServerPreset {
     label: &'static str,
     addr: &'static str,
     cert_sha256: &'static str,
+    federated: bool,
 }
 
-const SERVER_PRESETS: &[ServerPreset] = &[ServerPreset {
-    label: "主服务器 (sync)",
-    addr: "sy.limnop.com:7788",
-    cert_sha256: "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18",
-}];
+const SERVER_PRESETS: &[ServerPreset] = &[
+    ServerPreset {
+        label: "国内中继 (sync)",
+        addr: "syclip.limnop.com:7788",
+        cert_sha256: "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18",
+        federated: false,
+    },
+    ServerPreset {
+        label: "海外中继 (vps)",
+        addr: "sy.limnop.com:7788",
+        cert_sha256: "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18",
+        federated: false,
+    },
+    ServerPreset {
+        label: "以 syclip.limnop.com 为核心的联合服务器群",
+        addr: "syclip.limnop.com:7788",
+        cert_sha256: "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18",
+        federated: true,
+    },
+];
 
 enum PreviewCache {
     Empty,
@@ -122,7 +138,7 @@ struct PairModal {
 impl PairModal {
     fn new(current_user: &str) -> Self {
         Self {
-            server_idx: 0,
+            server_idx: 2, // Default to federated cluster mode
             custom_server: String::new(),
             mode: PairMode::Join,
             username: current_user.to_string(),
@@ -158,14 +174,14 @@ impl PairModal {
         self.field = fields[next];
     }
 
-    fn active_server(&self) -> (&str, Option<[u8; 32]>) {
+    fn active_server(&self) -> (&str, Option<[u8; 32]>, bool) {
         if let Some(p) = SERVER_PRESETS.get(self.server_idx) {
             let pin = hex::decode(p.cert_sha256)
                 .ok()
                 .and_then(|b| <[u8; 32]>::try_from(b).ok());
-            (p.addr, pin)
+            (p.addr, pin, p.federated)
         } else {
-            (self.custom_server.trim(), None)
+            (self.custom_server.trim(), None, false)
         }
     }
 }
@@ -401,7 +417,7 @@ impl App {
         if modal.pending.is_some() {
             return;
         }
-        let (addr, pin) = modal.active_server();
+        let (addr, pin, federated) = modal.active_server();
         let addr = addr.to_string();
         if addr.is_empty() {
             modal.error = Some("请输入服务器地址 (ip:port)".into());
@@ -463,6 +479,8 @@ impl App {
                         history_max_items: existing_cfg.as_ref().map(|c| c.history_max_items).unwrap_or(config::DEFAULT_HISTORY_MAX_ITEMS),
                         history_max_age_secs: existing_cfg.as_ref().map(|c| c.history_max_age_secs).unwrap_or(config::DEFAULT_HISTORY_MAX_AGE_SECS),
                         history_max_bytes: existing_cfg.as_ref().map(|c| c.history_max_bytes).unwrap_or(config::DEFAULT_HISTORY_MAX_BYTES),
+                        federated,
+                        extra_relays: existing_cfg.as_ref().map(|c| c.extra_relays.clone()).unwrap_or_default(),
                     };
                     cfg.save()?;
                     Ok::<_, anyhow::Error>(reg_info)
@@ -853,6 +871,7 @@ struct TopologyView {
     session_start_ms: u64,
     devices: Vec<DeviceInfo>,
     events: HashMap<String, ProbeEvent>,
+    active_relays: usize,
     sel: usize,
     /// Start of the current 5s animation window (outgoing probe or incoming notice).
     probe_start_ms: Option<u64>,
@@ -870,7 +889,7 @@ impl TopologyView {
     fn new(server: String, self_id: String, session_start_ms: u64) -> Self {
         let mut v = Self {
             server, self_id, session_start_ms,
-            devices: Vec::new(), events: HashMap::new(), sel: 0,
+            devices: Vec::new(), events: HashMap::new(), active_relays: 0, sel: 0,
             probe_start_ms: None, outgoing: false, last_self_response_ms: 0,
             status: String::new(), tick: 0, last_poll_ms: 0,
             upload_input: None, upload: UploadState::default(), confirm_kick: None,
@@ -889,6 +908,7 @@ impl TopologyView {
             if let Ok(st) = serde_json::from_str::<ProbeState>(&json) {
                 self.devices = st.devices;
                 self.events = st.events;
+                self.active_relays = st.active_relays;
             }
         }
         if let Ok(json) = ipc::send_cmd_data(&IpcCmd::UploadStatus) {
@@ -1214,10 +1234,14 @@ fn draw_topology(f: &mut Frame, area: Rect, view: &TopologyView) {
             }
         }
         // Center server node.
-        let srv_label = "◈ 服务器";
-        let srv_w = UnicodeWidthStr::width(srv_label) as u16;
+        let srv_label = if view.active_relays > 0 {
+            format!("◈ 联合群 (主+{})", view.active_relays)
+        } else {
+            "◈ 服务器".to_string()
+        };
+        let srv_w = UnicodeWidthStr::width(srv_label.as_str()) as u16;
         let sx = cx.saturating_sub(srv_w / 2).max(inner.x);
-        f.buffer_mut().set_string(sx, cy.saturating_sub(1), srv_label,
+        f.buffer_mut().set_string(sx, cy.saturating_sub(1), &srv_label,
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
         let addr: String = view.server.chars().take(inner.width.saturating_sub(2) as usize).collect();
         let aw = UnicodeWidthStr::width(addr.as_str()) as u16;
